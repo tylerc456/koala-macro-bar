@@ -154,7 +154,7 @@ The app contains **no vision models, no LLM calls, and no API keys**. It acts pu
 1. Captures a native-resolution PNG screenshot via `AccessibilityService.takeScreenshot()` (no `MediaProjection` prompt).
 2. Uploads the screenshot and metadata JSON to your Google Drive `"Agent Bridge"` folder.
 3. Polls Drive every 10 seconds for the external agent's next instruction (`step-NNN-action.json`).
-4. Dispatches the requested action (`tap`, `long_press`, `swipe`, `back`, or `global`), waits `delay_after_ms`, and repeats.
+4. Dispatches the requested action (`tap`, `long_press`, `swipe`, `back`, `global`, or a sequential `batch` of actions), waits `delay_after_ms`, and repeats.
 
 ### One-Time Google Drive Setup
 1. **Google Cloud OAuth Client (for personal sideloaded builds):**
@@ -180,7 +180,7 @@ The app contains **no vision models, no LLM calls, and no API keys**. It acts pu
    - The **Start Explore Mode** button on the main dashboard (confirm the test-project safety prompt and switch to the target app).
 3. While active, a persistent top overlay banner displays:
    `Exploring - step N - tap STOP to end`
-4. **Instant Kill Switch:** Tap **STOP** on the persistent banner, **STOP** on the floating macro bar, **STOP Explore** in the ongoing notification, or **Stop Explore Mode** in the dashboard to end the session immediately.
+4. **Instant Kill Switch:** Tap **STOP** on the persistent banner, **STOP** on the floating macro bar, **STOP Explore** in the ongoing notification, or **Stop Explore Mode** in the dashboard to end the session immediately (including interrupting a running `batch` between steps).
 
 ### Drive File Protocol
 
@@ -213,23 +213,24 @@ Uploaded immediately after `step-NNN.png`:
 ```
 - `step`: 1-based step counter (`NNN` is 3-digit zero-padded in filenames, e.g., `step-001.png`, `step-001.json`).
 - `screen_w`, `screen_h`: native pixel dimensions of the captured screenshot.
-- `last_action`: `"start"` on step 1, then `"tap <element>"`, `"long_press <element>"`, `"swipe <element>"`, `"back"`, or `"global <global_action>"` on subsequent steps.
+- `last_action`: `"start"` on step 1, then `"tap <element>"`, `"long_press <element>"`, `"swipe <element>"`, `"back"`, `"global <global_action>"`, or `"batch <element>"` (appending `"(interrupted at <index>)"` if a batch stopped early) on subsequent steps.
 - `timestamp`: ISO-8601 UTC timestamp.
 
 #### Agent -> App: `step-NNN-action.json`
-Polled every **10 seconds**. Supported `action` values are `"tap"`, `"long_press"`, `"swipe"`, `"back"`, `"global"`, `"done"`, and `"stop"`:
+Polled every **10 seconds**. Supported `action` values are `"tap"`, `"long_press"`, `"swipe"`, `"back"`, `"global"`, `"batch"`, `"done"`, and `"stop"`:
 
 - **`"tap"` / `"long_press"`**: requires normalized coordinates `x` and `y` in `[0.0, 1.0]`, mapped onto `(screen_w, screen_h)` and dispatched via `AccessibilityService.dispatchGesture()`.
 - **`"swipe"`**: requires normalized start/end coordinates `x1`, `y1`, `x2`, `y2` in `[0.0, 1.0]` and optional `duration_ms` *(default `300`, clamped to `50..2000`)*. Dispatched via `AccessibilityService.dispatchGesture()` along a linear path from `(x1, y1)` to `(x2, y2)` over `duration_ms` — useful for scrolling, opening drawers, bottom-edge home swipes, or slower swipe-up recents gestures.
 - **`"back"`**: executes `AccessibilityService.performGlobalAction(GLOBAL_ACTION_BACK)`.
 - **`"global"`**: requires `"global_action"` set to one of `"home"`, `"recents"`, `"notifications"`, or `"quick_settings"`. Executed via `AccessibilityService.performGlobalAction()` (`GLOBAL_ACTION_HOME`, `GLOBAL_ACTION_RECENTS`, `GLOBAL_ACTION_NOTIFICATIONS`, `GLOBAL_ACTION_QUICK_SETTINGS`). Prefer `"global"` over edge swipes for reliable app switching.
+- **`"batch"`**: executes a known sequence of actions without a screenshot round-trip between sub-steps. Requires `"steps"`: a non-empty JSON array of at most **50** sub-actions. Each entry in `steps` uses the same schema and validation as a top-level action (`tap`, `long_press`, `swipe`, `back`, `global`), except nested `"batch"`, `"done"`, and `"stop"` are not allowed. Steps run sequentially, honoring each sub-step's `delay_after_ms` *(default `800`, clamped to `0..30000`)*; top-level `delay_after_ms` on `"batch"` defaults to `0`. The **STOP** kill switch interrupts a running batch between steps. After the batch completes (or is interrupted), the app captures and uploads the next screenshot (`step-(NNN+1).png` + `step-(NNN+1).json`) so the agent can verify the result.
 - **`"done"`**: ends the session normally and uploads `explore-log.json`.
 - **`"stop"`**: ends the session immediately and uploads `explore-log.json`.
 
 Common optional fields on any action:
-- `element` *(optional)*: semantic label logged and echoed into the next step's `last_action` (for `tap`, `long_press`, and `swipe`).
+- `element` *(optional)*: semantic label logged and echoed into the next step's `last_action` (for `tap`, `long_press`, `swipe`, and `batch`).
 - `reason` *(optional)*: free text from the agent, recorded in `explore-log.json`.
-- `delay_after_ms` *(optional, default `800`, clamped to `0..30000`)*: wait duration after executing the action before capturing `step-(NNN+1)`.
+- `delay_after_ms` *(optional, default `800` for single actions and batch sub-steps, `0` for top-level `batch`, clamped to `0..30000`)*: wait duration after executing the action before the next sub-step or before capturing `step-(NNN+1)`.
 
 **Examples**
 
@@ -279,12 +280,27 @@ Global system action (reliable app switching via Recents or Home):
 }
 ```
 
+Batch (execute a known multi-step sequence, then upload one verification screenshot):
+```json
+{
+  "action": "batch",
+  "element": "open_waveform_and_home",
+  "reason": "Open edit waveform menu then return to home screen",
+  "steps": [
+    {"action": "tap", "x": 0.85, "y": 0.425, "element": "edit_btn", "delay_after_ms": 500},
+    {"action": "tap", "x": 0.852, "y": 0.12, "element": "waveform_menu_btn", "delay_after_ms": 500},
+    {"action": "global", "global_action": "home", "delay_after_ms": 1000}
+  ]
+}
+```
+
 #### Audit Log: `explore-log.json`
-Written atomically after every step to `/data/data/com.koalamacrobar/files/explore-log.json` and uploaded to `explore/<YYYY-MM-DD-HHMM>/explore-log.json` when the session ends — so every step (`step`, `action`, `element`, `reason`, `x`, `y`, `x1`, `y1`, `x2`, `y2`, `duration_ms`, `global_action`, `screen_w`, `screen_h`, `timestamp`, `status`) and the end reason remain auditable even if Drive fails midway.
+Written atomically after every step to `/data/data/com.koalamacrobar/files/explore-log.json` and uploaded to `explore/<YYYY-MM-DD-HHMM>/explore-log.json` when the session ends — so every step (`step`, `action`, `element`, `reason`, `x`, `y`, `x1`, `y1`, `x2`, `y2`, `duration_ms`, `global_action`, `screen_w`, `screen_h`, `timestamp`, `status`) and the end reason remain auditable even if Drive fails midway. For `"batch"` steps, the log entry also includes `sub_actions` (the ordered list of executed sub-actions with their 0-based `index`, parameters, `delay_after_ms`, `timestamp`, and `status`), `interrupted` (`true`/`false`), and `interrupted_at_index` when interrupted.
 
 ### Safety Caps & Reliability
-- **Maximum steps:** `200` steps per session.
-- **Maximum duration:** `4 hours` per session (checked between steps, during uploads, and on every poll).
+- **Maximum steps:** `200` steps per session (each `batch` counts as 1 step).
+- **Maximum executed actions:** `1000` executed actions across the session (single actions count as 1; each executed sub-action in a `batch` counts as 1; max `50` steps per `batch`).
+- **Maximum duration:** `4 hours` per session (checked between steps, between batch sub-actions, during uploads, and on every poll).
 - **Poll timeout:** `30 minutes` per step — if no `step-NNN-action.json` appears within 30 minutes, the session ends and logs the timeout reason.
 - **Keep-awake & foreground service:** Runs inside `ExploreForegroundService` (`specialUse`) with a `PARTIAL_WAKE_LOCK` (bounded by the 4-hour cap) and `FLAG_KEEP_SCREEN_ON` on the persistent Explore banner.
 - **Transient error resilience:** Network drops, HTTP 429/5xx Drive errors, and hourly OAuth token expirations (HTTP 401) are retried automatically with exponential backoff and token refresh so temporary blips do not abort overnight sessions.

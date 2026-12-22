@@ -260,6 +260,195 @@ class ExploreJsonCodecTest {
         assertEquals("recents", globalEntry.getString("global_action"))
         assertEquals(false, globalEntry.has("x1"))
         assertEquals(false, globalEntry.has("duration_ms"))
+        assertEquals(false, globalEntry.has("sub_actions"))
+        assertEquals(false, globalEntry.has("interrupted"))
+    }
+
+    @Test
+    fun parseActionSupportsValidBatchAndClampsDelays() {
+        val batch = ExploreJsonCodec.parseAction(
+            """
+            {
+              "action": "batch",
+              "element": "open_waveform_home",
+              "reason": "Open edit waveform menu then return home",
+              "steps": [
+                {"action": "tap", "x": 0.85, "y": 0.425, "element": "edit_btn", "delay_after_ms": 500},
+                {"action": "long_press", "x": 0.2, "y": 0.3, "element": "pad_1", "delay_after_ms": -10},
+                {"action": "swipe", "x1": 0.5, "y1": 0.8, "x2": 0.5, "y2": 0.2, "duration_ms": 4000, "delay_after_ms": 99999},
+                {"action": "back"},
+                {"action": "global", "global_action": "home", "delay_after_ms": 1000}
+              ]
+            }
+            """.trimIndent()
+        )
+        assertEquals(ExploreActionType.BATCH, batch.action)
+        assertEquals("open_waveform_home", batch.element)
+        assertEquals("Open edit waveform menu then return home", batch.reason)
+        assertEquals("batch open_waveform_home", batch.formatLastAction())
+        assertEquals(0L, batch.delayAfterMs)
+        assertEquals(5, batch.steps.size)
+
+        val s0 = batch.steps[0]
+        assertEquals(ExploreActionType.TAP, s0.action)
+        assertEquals(0.85, s0.x!!, 1e-6)
+        assertEquals(0.425, s0.y!!, 1e-6)
+        assertEquals("edit_btn", s0.element)
+        assertEquals(500L, s0.delayAfterMs)
+
+        val s1 = batch.steps[1]
+        assertEquals(ExploreActionType.LONG_PRESS, s1.action)
+        assertEquals(0L, s1.delayAfterMs)
+
+        val s2 = batch.steps[2]
+        assertEquals(ExploreActionType.SWIPE, s2.action)
+        assertEquals(ExploreConstants.MAX_SWIPE_DURATION_MS, s2.durationMs)
+        assertEquals(ExploreConstants.MAX_DELAY_AFTER_MS, s2.delayAfterMs)
+
+        val s3 = batch.steps[3]
+        assertEquals(ExploreActionType.BACK, s3.action)
+        assertEquals(ExploreConstants.DEFAULT_DELAY_AFTER_MS, s3.delayAfterMs)
+
+        val s4 = batch.steps[4]
+        assertEquals(ExploreActionType.GLOBAL, s4.action)
+        assertEquals(ExploreGlobalAction.HOME, s4.globalAction)
+        assertEquals(1000L, s4.delayAfterMs)
+
+        val unlabeled = ExploreJsonCodec.parseAction(
+            """{"action": "batch", "delay_after_ms": 250, "steps": [{"action": "back"}]}"""
+        )
+        assertEquals("batch", unlabeled.formatLastAction())
+        assertEquals(250L, unlabeled.delayAfterMs)
+
+        val fiftySteps = (1..ExploreConstants.MAX_BATCH_STEPS)
+            .joinToString(",") { """{"action":"back","delay_after_ms":0}""" }
+        val maxBatch = ExploreJsonCodec.parseAction("""{"action":"batch","steps":[$fiftySteps]}""")
+        assertEquals(ExploreConstants.MAX_BATCH_STEPS, maxBatch.steps.size)
+    }
+
+    @Test
+    fun parseActionRejectsEmptyOrMalformedBatchSteps() {
+        val invalidBatches = listOf(
+            """{"action": "batch"}""",
+            """{"action": "batch", "steps": null}""",
+            """{"action": "batch", "steps": []}""",
+            """{"action": "batch", "steps": "tap"}""",
+            """{"action": "batch", "steps": [123]}""",
+            """{"action": "batch", "steps": [{}]}""",
+            """{"action": "batch", "steps": [{"action": "tap", "x": 1.5, "y": 0.5}]}""",
+            """{"action": "batch", "steps": [{"action": "global", "global_action": "invalid"}]}"""
+        )
+        for (payload in invalidBatches) {
+            assertThrows("Expected rejection for: $payload", IllegalArgumentException::class.java) {
+                ExploreJsonCodec.parseAction(payload)
+            }
+        }
+    }
+
+    @Test
+    fun parseActionRejectsBatchWithMoreThanFiftySteps() {
+        val fiftyOneSteps = (1..(ExploreConstants.MAX_BATCH_STEPS + 1))
+            .joinToString(",") { """{"action":"back"}""" }
+        assertThrows(IllegalArgumentException::class.java) {
+            ExploreJsonCodec.parseAction("""{"action":"batch","steps":[$fiftyOneSteps]}""")
+        }
+    }
+
+    @Test
+    fun parseActionRejectsNestedBatchInsideSteps() {
+        val payload = """
+            {
+              "action": "batch",
+              "element": "outer",
+              "steps": [
+                {"action": "back"},
+                {
+                  "action": "batch",
+                  "element": "inner",
+                  "steps": [{"action": "back"}]
+                }
+              ]
+            }
+        """.trimIndent()
+        assertThrows(IllegalArgumentException::class.java) {
+            ExploreJsonCodec.parseAction(payload)
+        }
+    }
+
+    @Test
+    fun parseActionRejectsDoneAndStopInsideBatchSteps() {
+        val withDone = """
+            {
+              "action": "batch",
+              "steps": [
+                {"action": "tap", "x": 0.5, "y": 0.5},
+                {"action": "done", "reason": "finish"}
+              ]
+            }
+        """.trimIndent()
+        assertThrows(IllegalArgumentException::class.java) {
+            ExploreJsonCodec.parseAction(withDone)
+        }
+
+        val withStop = """
+            {
+              "action": "batch",
+              "steps": [
+                {"action": "stop", "reason": "halt"}
+              ]
+            }
+        """.trimIndent()
+        assertThrows(IllegalArgumentException::class.java) {
+            ExploreJsonCodec.parseAction(withStop)
+        }
+    }
+
+    @Test
+    fun serializeSessionLogIncludesBatchSubActionsAndInterruptionMetadata() {
+        val log = ExploreSessionLog(
+            sessionId = "2026-12-22-0615",
+            startedAt = "2026-12-22T06:15:00Z",
+            steps = listOf(
+                ExploreLogEntry(
+                    step = 1,
+                    action = "batch",
+                    element = "open_menu",
+                    reason = "Open menu sequence",
+                    subActions = listOf(
+                        ExploreBatchSubActionLog(
+                            index = 0,
+                            action = "tap",
+                            element = "edit_btn",
+                            x = 0.85,
+                            y = 0.425,
+                            delayAfterMs = 500L,
+                            timestamp = "2026-12-22T06:15:01Z",
+                            status = "ok"
+                        )
+                    ),
+                    interrupted = true,
+                    interruptedAtIndex = 1,
+                    screenW = 1080,
+                    screenH = 2400,
+                    timestamp = "2026-12-22T06:15:02Z",
+                    status = "interrupted"
+                )
+            )
+        )
+        val parsed = JSONObject(ExploreJsonCodec.serializeSessionLog(log))
+        val batchEntry = parsed.getJSONArray("steps").getJSONObject(0)
+        assertEquals("batch", batchEntry.getString("action"))
+        assertEquals("open_menu", batchEntry.getString("element"))
+        assertEquals(true, batchEntry.getBoolean("interrupted"))
+        assertEquals(1, batchEntry.getInt("interrupted_at_index"))
+        assertEquals("interrupted", batchEntry.getString("status"))
+        val subActions = batchEntry.getJSONArray("sub_actions")
+        assertEquals(1, subActions.length())
+        assertEquals(0, subActions.getJSONObject(0).getInt("index"))
+        assertEquals("tap", subActions.getJSONObject(0).getString("action"))
+        assertEquals("edit_btn", subActions.getJSONObject(0).getString("element"))
+        assertEquals(0.85, subActions.getJSONObject(0).getDouble("x"), 1e-6)
+        assertEquals(500L, subActions.getJSONObject(0).getLong("delay_after_ms"))
     }
 
     @Test

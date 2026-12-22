@@ -2,6 +2,8 @@ package com.koalamacrobar.explore
 
 object ExploreConstants {
     const val MAX_STEPS = 200
+    const val MAX_BATCH_STEPS = 50
+    const val MAX_TOTAL_ACTIONS = 1000
     const val MAX_DURATION_MS = 4L * 60L * 60L * 1000L // 4 hours
     const val POLL_INTERVAL_MS = 10_000L // 10 seconds
     const val POLL_TIMEOUT_MS = 30L * 60L * 1000L // 30 minutes
@@ -30,6 +32,7 @@ enum class ExploreActionType(val wireValue: String) {
     SWIPE("swipe"),
     BACK("back"),
     GLOBAL("global"),
+    BATCH("batch"),
     DONE("done"),
     STOP("stop");
 
@@ -75,6 +78,7 @@ data class ExploreAction(
     val y2: Double? = null,
     val durationMs: Long? = null,
     val globalAction: ExploreGlobalAction? = null,
+    val steps: List<ExploreAction> = emptyList(),
     val element: String? = null,
     val reason: String? = null,
     val delayAfterMs: Long = ExploreConstants.DEFAULT_DELAY_AFTER_MS
@@ -93,11 +97,31 @@ data class ExploreAction(
                 val target = globalAction?.wireValue.orEmpty()
                 if (target.isNotEmpty()) "global $target" else "global"
             }
+            ExploreActionType.BATCH ->
+                if (cleanElement.isNotEmpty()) "batch $cleanElement" else "batch"
             ExploreActionType.DONE -> "done"
             ExploreActionType.STOP -> "stop"
         }
     }
 }
+
+data class ExploreBatchSubActionLog(
+    val index: Int,
+    val action: String,
+    val element: String? = null,
+    val reason: String? = null,
+    val x: Double? = null,
+    val y: Double? = null,
+    val x1: Double? = null,
+    val y1: Double? = null,
+    val x2: Double? = null,
+    val y2: Double? = null,
+    val durationMs: Long? = null,
+    val globalAction: String? = null,
+    val delayAfterMs: Long? = null,
+    val timestamp: String,
+    val status: String = "ok"
+)
 
 data class ExploreLogEntry(
     val step: Int,
@@ -112,6 +136,9 @@ data class ExploreLogEntry(
     val y2: Double? = null,
     val durationMs: Long? = null,
     val globalAction: String? = null,
+    val subActions: List<ExploreBatchSubActionLog>? = null,
+    val interrupted: Boolean? = null,
+    val interruptedAtIndex: Int? = null,
     val screenW: Int? = null,
     val screenH: Int? = null,
     val timestamp: String,

@@ -61,6 +61,7 @@ object AccessibilityExploreDeviceController : ExploreDeviceController {
 data class ExploreRunConfig(
     val bridgeFolderId: String,
     val maxSteps: Int = ExploreConstants.MAX_STEPS,
+    val maxTotalActions: Int = ExploreConstants.MAX_TOTAL_ACTIONS,
     val maxDurationMs: Long = ExploreConstants.MAX_DURATION_MS,
     val pollIntervalMs: Long = ExploreConstants.POLL_INTERVAL_MS,
     val pollTimeoutMs: Long = ExploreConstants.POLL_TIMEOUT_MS,
@@ -72,7 +73,8 @@ data class ExploreSessionResult(
     val totalSteps: Int,
     val endReason: String,
     val isError: Boolean,
-    val logUploaded: Boolean
+    val logUploaded: Boolean,
+    val totalExecutedActions: Int = 0
 )
 
 /**
@@ -107,6 +109,7 @@ class ExploreSessionRunner(
         var sessionId: String? = null
         var sessionFolderId: String? = null
         var currentStep = 0
+        var totalExecutedActions = 0
         var endReason = "Session ended"
         var isError = false
         var wasCancelled = false
@@ -216,6 +219,7 @@ class ExploreSessionRunner(
                         sessionId = sessionId,
                         sessionFolderId = sessionFolderId,
                         totalSteps = currentStep,
+                        totalExecutedActions = totalExecutedActions,
                         endReason = endReason,
                         isError = true,
                         wasCancelled = false,
@@ -405,85 +409,25 @@ class ExploreSessionRunner(
                         break
                     }
 
-                    ExploreActionType.TAP -> {
-                        val px = ExploreJsonCodec.normalizedToPixel(action.x!!, captured.width)
-                        val py = ExploreJsonCodec.normalizedToPixel(action.y!!, captured.height)
-                        onState(
-                            ExploreState.Running(
-                                sessionId = sessionFolder.name,
-                                step = step,
-                                phase = "Executing ${action.formatLastAction()}",
-                                lastAction = lastAction
-                            )
-                        )
-                        val execResult = device.performTap(px, py)
-                        logStore.recordStep(
-                            ExploreLogEntry(
-                                step = step,
-                                action = action.action.wireValue,
-                                element = action.element,
-                                reason = action.reason,
-                                x = action.x,
-                                y = action.y,
-                                screenW = captured.width,
-                                screenH = captured.height,
-                                timestamp = nowIso(),
-                                status = if (execResult.isSuccess) "ok" else "gesture_failed"
-                            )
-                        )
-                        if (execResult.isFailure) {
-                            isError = true
-                            endReason = "Tap failed at step $step: ${execResult.exceptionOrNull()?.message}"
-                            break
-                        }
-                        lastAction = action.formatLastAction()
-                    }
-
-                    ExploreActionType.LONG_PRESS -> {
-                        val px = ExploreJsonCodec.normalizedToPixel(action.x!!, captured.width)
-                        val py = ExploreJsonCodec.normalizedToPixel(action.y!!, captured.height)
-                        onState(
-                            ExploreState.Running(
-                                sessionId = sessionFolder.name,
-                                step = step,
-                                phase = "Executing ${action.formatLastAction()}",
-                                lastAction = lastAction
-                            )
-                        )
-                        val execResult = device.performLongPress(px, py)
-                        logStore.recordStep(
-                            ExploreLogEntry(
-                                step = step,
-                                action = action.action.wireValue,
-                                element = action.element,
-                                reason = action.reason,
-                                x = action.x,
-                                y = action.y,
-                                screenW = captured.width,
-                                screenH = captured.height,
-                                timestamp = nowIso(),
-                                status = if (execResult.isSuccess) "ok" else "gesture_failed"
-                            )
-                        )
-                        if (execResult.isFailure) {
-                            isError = true
+                    ExploreActionType.TAP,
+                    ExploreActionType.LONG_PRESS,
+                    ExploreActionType.SWIPE,
+                    ExploreActionType.BACK,
+                    ExploreActionType.GLOBAL -> {
+                        if (totalExecutedActions >= config.maxTotalActions) {
                             endReason =
-                                "Long press failed at step $step: ${execResult.exceptionOrNull()?.message}"
+                                "Reached maximum executed actions cap (${config.maxTotalActions} actions)"
                             break
                         }
-                        lastAction = action.formatLastAction()
-                    }
-
-                    ExploreActionType.SWIPE -> {
-                        val px1 = ExploreJsonCodec.normalizedToPixel(action.x1!!, captured.width)
-                        val py1 = ExploreJsonCodec.normalizedToPixel(action.y1!!, captured.height)
-                        val px2 = ExploreJsonCodec.normalizedToPixel(action.x2!!, captured.width)
-                        val py2 = ExploreJsonCodec.normalizedToPixel(action.y2!!, captured.height)
-                        val durationMs = (action.durationMs ?: ExploreConstants.DEFAULT_SWIPE_DURATION_MS)
-                            .coerceIn(
-                                ExploreConstants.MIN_SWIPE_DURATION_MS,
-                                ExploreConstants.MAX_SWIPE_DURATION_MS
-                            )
+                        val swipeDurationMs = if (action.action == ExploreActionType.SWIPE) {
+                            (action.durationMs ?: ExploreConstants.DEFAULT_SWIPE_DURATION_MS)
+                                .coerceIn(
+                                    ExploreConstants.MIN_SWIPE_DURATION_MS,
+                                    ExploreConstants.MAX_SWIPE_DURATION_MS
+                                )
+                        } else {
+                            null
+                        }
                         onState(
                             ExploreState.Running(
                                 sessionId = sessionFolder.name,
@@ -492,18 +436,26 @@ class ExploreSessionRunner(
                                 lastAction = lastAction
                             )
                         )
-                        val execResult = device.performSwipe(px1, py1, px2, py2, durationMs)
+                        val execResult = dispatchSingleAction(
+                            action = action,
+                            screenW = captured.width,
+                            screenH = captured.height
+                        )
+                        totalExecutedActions++
                         logStore.recordStep(
                             ExploreLogEntry(
                                 step = step,
                                 action = action.action.wireValue,
                                 element = action.element,
                                 reason = action.reason,
+                                x = action.x,
+                                y = action.y,
                                 x1 = action.x1,
                                 y1 = action.y1,
                                 x2 = action.x2,
                                 y2 = action.y2,
-                                durationMs = durationMs,
+                                durationMs = swipeDurationMs,
+                                globalAction = action.globalAction?.wireValue,
                                 screenW = captured.width,
                                 screenH = captured.height,
                                 timestamp = nowIso(),
@@ -512,75 +464,239 @@ class ExploreSessionRunner(
                         )
                         if (execResult.isFailure) {
                             isError = true
-                            endReason =
-                                "Swipe failed at step $step: ${execResult.exceptionOrNull()?.message}"
+                            endReason = formatSingleActionFailureReason(
+                                action = action,
+                                step = step,
+                                errorMessage = execResult.exceptionOrNull()?.message
+                            )
                             break
                         }
                         lastAction = action.formatLastAction()
                     }
 
-                    ExploreActionType.BACK -> {
-                        onState(
-                            ExploreState.Running(
-                                sessionId = sessionFolder.name,
-                                step = step,
-                                phase = "Executing back",
-                                lastAction = lastAction
+                    ExploreActionType.BATCH -> {
+                        val subActionLogs = mutableListOf<ExploreBatchSubActionLog>()
+                        var interrupted = false
+                        var interruptedAtIndex: Int? = null
+                        var batchEndReason: String? = null
+                        var batchIsError = false
+                        var batchCancelled = false
+                        var batchStatus = "ok"
+
+                        for ((index, subAction) in action.steps.withIndex()) {
+                            try {
+                                currentCoroutineContext().ensureActive()
+                            } catch (_: CancellationException) {
+                                interrupted = true
+                                interruptedAtIndex = index
+                                batchCancelled = true
+                                batchStatus = "interrupted"
+                                batchEndReason = "Stopped by user"
+                                break
+                            }
+
+                            if (nowMs() >= deadlineMs) {
+                                interrupted = true
+                                interruptedAtIndex = index
+                                batchStatus = "interrupted"
+                                batchEndReason =
+                                    "Maximum session duration (${formatDurationCap(config.maxDurationMs)}) reached"
+                                break
+                            }
+
+                            if (totalExecutedActions >= config.maxTotalActions) {
+                                interrupted = true
+                                interruptedAtIndex = index
+                                batchStatus = "interrupted"
+                                batchEndReason =
+                                    "Reached maximum executed actions cap (${config.maxTotalActions} actions)"
+                                break
+                            }
+
+                            onState(
+                                ExploreState.Running(
+                                    sessionId = sessionFolder.name,
+                                    step = step,
+                                    phase = "Executing ${action.formatLastAction()} (${index + 1}/${action.steps.size}: ${subAction.formatLastAction()})",
+                                    lastAction = lastAction
+                                )
                             )
-                        )
-                        val execResult = device.performBack()
+
+                            val execResult = try {
+                                dispatchSingleAction(
+                                    action = subAction,
+                                    screenW = captured.width,
+                                    screenH = captured.height
+                                )
+                            } catch (_: CancellationException) {
+                                interrupted = true
+                                interruptedAtIndex = index
+                                batchCancelled = true
+                                batchStatus = "interrupted"
+                                batchEndReason = "Stopped by user"
+                                break
+                            }
+
+                            totalExecutedActions++
+                            val subDurationMs = if (subAction.action == ExploreActionType.SWIPE) {
+                                (subAction.durationMs ?: ExploreConstants.DEFAULT_SWIPE_DURATION_MS)
+                                    .coerceIn(
+                                        ExploreConstants.MIN_SWIPE_DURATION_MS,
+                                        ExploreConstants.MAX_SWIPE_DURATION_MS
+                                    )
+                            } else {
+                                null
+                            }
+
+                            subActionLogs.add(
+                                ExploreBatchSubActionLog(
+                                    index = index,
+                                    action = subAction.action.wireValue,
+                                    element = subAction.element,
+                                    reason = subAction.reason,
+                                    x = subAction.x,
+                                    y = subAction.y,
+                                    x1 = subAction.x1,
+                                    y1 = subAction.y1,
+                                    x2 = subAction.x2,
+                                    y2 = subAction.y2,
+                                    durationMs = subDurationMs,
+                                    globalAction = subAction.globalAction?.wireValue,
+                                    delayAfterMs = subAction.delayAfterMs,
+                                    timestamp = nowIso(),
+                                    status = if (execResult.isSuccess) "ok" else "gesture_failed"
+                                )
+                            )
+
+                            if (execResult.isFailure) {
+                                interrupted = true
+                                interruptedAtIndex = index
+                                batchIsError = true
+                                batchStatus = "gesture_failed"
+                                batchEndReason =
+                                    "Batch sub-action #$index (${subAction.formatLastAction()}) failed at step $step: ${execResult.exceptionOrNull()?.message}"
+                                break
+                            }
+
+                            if (subAction.delayAfterMs > 0L) {
+                                val remainingCapMs = (deadlineMs - nowMs()).coerceAtLeast(0L)
+                                if (remainingCapMs == 0L) {
+                                    if (index < action.steps.lastIndex) {
+                                        interrupted = true
+                                        interruptedAtIndex = index + 1
+                                        batchStatus = "interrupted"
+                                    }
+                                    batchEndReason =
+                                        "Maximum session duration (${formatDurationCap(config.maxDurationMs)}) reached"
+                                    break
+                                }
+                                try {
+                                    sleepFn(min(subAction.delayAfterMs, remainingCapMs))
+                                } catch (_: CancellationException) {
+                                    if (index < action.steps.lastIndex) {
+                                        interrupted = true
+                                        interruptedAtIndex = index + 1
+                                        batchStatus = "interrupted"
+                                    }
+                                    batchCancelled = true
+                                    batchEndReason = "Stopped by user"
+                                    break
+                                }
+                            }
+                        }
+
                         logStore.recordStep(
                             ExploreLogEntry(
                                 step = step,
                                 action = action.action.wireValue,
                                 element = action.element,
                                 reason = action.reason,
+                                subActions = subActionLogs.toList(),
+                                interrupted = interrupted,
+                                interruptedAtIndex = interruptedAtIndex,
                                 screenW = captured.width,
                                 screenH = captured.height,
                                 timestamp = nowIso(),
-                                status = if (execResult.isSuccess) "ok" else "gesture_failed"
+                                status = batchStatus
                             )
                         )
-                        if (execResult.isFailure) {
-                            isError = true
-                            endReason = "Back action failed at step $step: ${execResult.exceptionOrNull()?.message}"
-                            break
-                        }
-                        lastAction = action.formatLastAction()
-                    }
 
-                    ExploreActionType.GLOBAL -> {
-                        val globalAction = action.globalAction!!
-                        onState(
-                            ExploreState.Running(
-                                sessionId = sessionFolder.name,
-                                step = step,
-                                phase = "Executing ${action.formatLastAction()}",
-                                lastAction = lastAction
+                        lastAction = if (interrupted && interruptedAtIndex != null) {
+                            "${action.formatLastAction()} (interrupted at $interruptedAtIndex)"
+                        } else {
+                            action.formatLastAction()
+                        }
+
+                        if (batchCancelled) {
+                            wasCancelled = true
+                            endReason = "Stopped by user"
+                            uploadVerificationScreenshot(
+                                sessionFolderId = sessionFolder.id,
+                                sessionName = sessionFolder.name,
+                                nextStep = step + 1,
+                                lastAction = lastAction,
+                                timeoutMs = CANCEL_UPLOAD_TIMEOUT_MS,
+                                onState = onState
                             )
-                        )
-                        val execResult = device.performGlobalAction(globalAction)
-                        logStore.recordStep(
-                            ExploreLogEntry(
-                                step = step,
-                                action = action.action.wireValue,
-                                element = action.element,
-                                reason = action.reason,
-                                globalAction = globalAction.wireValue,
-                                screenW = captured.width,
-                                screenH = captured.height,
-                                timestamp = nowIso(),
-                                status = if (execResult.isSuccess) "ok" else "gesture_failed"
+                            logStore.recordStep(
+                                ExploreLogEntry(
+                                    step = currentStep,
+                                    action = "user_stop",
+                                    reason = endReason,
+                                    timestamp = nowIso(),
+                                    status = "stopped"
+                                )
                             )
-                        )
-                        if (execResult.isFailure) {
-                            isError = true
-                            endReason =
-                                "Global action '${globalAction.wireValue}' failed at step $step: ${execResult.exceptionOrNull()?.message}"
                             break
                         }
-                        lastAction = action.formatLastAction()
+
+                        if (batchEndReason != null) {
+                            isError = batchIsError
+                            endReason = batchEndReason
+                            uploadVerificationScreenshot(
+                                sessionFolderId = sessionFolder.id,
+                                sessionName = sessionFolder.name,
+                                nextStep = step + 1,
+                                lastAction = lastAction,
+                                timeoutMs = VERIFICATION_UPLOAD_TIMEOUT_MS,
+                                onState = onState
+                            )
+                            break
+                        }
+
+                        if (totalExecutedActions >= config.maxTotalActions) {
+                            endReason =
+                                "Reached maximum executed actions cap (${config.maxTotalActions} actions)"
+                            uploadVerificationScreenshot(
+                                sessionFolderId = sessionFolder.id,
+                                sessionName = sessionFolder.name,
+                                nextStep = step + 1,
+                                lastAction = lastAction,
+                                timeoutMs = VERIFICATION_UPLOAD_TIMEOUT_MS,
+                                onState = onState
+                            )
+                            break
+                        }
+
+                        if (step >= config.maxSteps) {
+                            endReason = "Reached maximum step cap (${config.maxSteps} steps)"
+                            uploadVerificationScreenshot(
+                                sessionFolderId = sessionFolder.id,
+                                sessionName = sessionFolder.name,
+                                nextStep = step + 1,
+                                lastAction = lastAction,
+                                timeoutMs = VERIFICATION_UPLOAD_TIMEOUT_MS,
+                                onState = onState
+                            )
+                            break
+                        }
                     }
+                }
+
+                if (totalExecutedActions >= config.maxTotalActions) {
+                    endReason =
+                        "Reached maximum executed actions cap (${config.maxTotalActions} actions)"
+                    break
                 }
 
                 if (step >= config.maxSteps) {
@@ -649,6 +765,7 @@ class ExploreSessionRunner(
             sessionId = sessionId,
             sessionFolderId = sessionFolderId,
             totalSteps = currentStep,
+            totalExecutedActions = totalExecutedActions,
             endReason = endReason,
             isError = isError,
             wasCancelled = wasCancelled,
@@ -656,10 +773,114 @@ class ExploreSessionRunner(
         )
     }
 
+    private suspend fun dispatchSingleAction(
+        action: ExploreAction,
+        screenW: Int,
+        screenH: Int
+    ): Result<Unit> = when (action.action) {
+        ExploreActionType.TAP -> {
+            val px = ExploreJsonCodec.normalizedToPixel(action.x!!, screenW)
+            val py = ExploreJsonCodec.normalizedToPixel(action.y!!, screenH)
+            device.performTap(px, py)
+        }
+        ExploreActionType.LONG_PRESS -> {
+            val px = ExploreJsonCodec.normalizedToPixel(action.x!!, screenW)
+            val py = ExploreJsonCodec.normalizedToPixel(action.y!!, screenH)
+            device.performLongPress(px, py)
+        }
+        ExploreActionType.SWIPE -> {
+            val px1 = ExploreJsonCodec.normalizedToPixel(action.x1!!, screenW)
+            val py1 = ExploreJsonCodec.normalizedToPixel(action.y1!!, screenH)
+            val px2 = ExploreJsonCodec.normalizedToPixel(action.x2!!, screenW)
+            val py2 = ExploreJsonCodec.normalizedToPixel(action.y2!!, screenH)
+            val durationMs = (action.durationMs ?: ExploreConstants.DEFAULT_SWIPE_DURATION_MS)
+                .coerceIn(
+                    ExploreConstants.MIN_SWIPE_DURATION_MS,
+                    ExploreConstants.MAX_SWIPE_DURATION_MS
+                )
+            device.performSwipe(px1, py1, px2, py2, durationMs)
+        }
+        ExploreActionType.BACK -> device.performBack()
+        ExploreActionType.GLOBAL -> device.performGlobalAction(action.globalAction!!)
+        ExploreActionType.BATCH,
+        ExploreActionType.DONE,
+        ExploreActionType.STOP -> Result.failure(
+            IllegalArgumentException("Cannot dispatch non-gesture action '${action.action.wireValue}'")
+        )
+    }
+
+    private fun formatSingleActionFailureReason(
+        action: ExploreAction,
+        step: Int,
+        errorMessage: String?
+    ): String = when (action.action) {
+        ExploreActionType.TAP -> "Tap failed at step $step: $errorMessage"
+        ExploreActionType.LONG_PRESS -> "Long press failed at step $step: $errorMessage"
+        ExploreActionType.SWIPE -> "Swipe failed at step $step: $errorMessage"
+        ExploreActionType.BACK -> "Back action failed at step $step: $errorMessage"
+        ExploreActionType.GLOBAL ->
+            "Global action '${action.globalAction?.wireValue}' failed at step $step: $errorMessage"
+        ExploreActionType.BATCH,
+        ExploreActionType.DONE,
+        ExploreActionType.STOP -> "Action '${action.action.wireValue}' failed at step $step: $errorMessage"
+    }
+
+    private suspend fun uploadVerificationScreenshot(
+        sessionFolderId: String,
+        sessionName: String,
+        nextStep: Int,
+        lastAction: String,
+        timeoutMs: Long,
+        onState: (ExploreState) -> Unit
+    ) {
+        withContext(NonCancellable) {
+            withTimeoutOrNull(timeoutMs) {
+                runCatching {
+                    val pngFileName = ExploreJsonCodec.stepScreenshotFileName(nextStep)
+                    val metaFileName = ExploreJsonCodec.stepMetadataFileName(nextStep)
+                    val localPng = File(tempDir, pngFileName)
+                    onState(
+                        ExploreState.Running(
+                            sessionId = sessionName,
+                            step = nextStep,
+                            phase = "Capturing verification screenshot",
+                            lastAction = lastAction
+                        )
+                    )
+                    val captured = device.captureScreenshot(localPng).getOrThrow()
+                    try {
+                        drive.uploadFile(
+                            parentId = sessionFolderId,
+                            fileName = pngFileName,
+                            mimeType = "image/png",
+                            file = captured.file
+                        )
+                        val stepMeta = ExploreStepMetadata(
+                            step = nextStep,
+                            screenW = captured.width,
+                            screenH = captured.height,
+                            lastAction = lastAction,
+                            timestamp = nowIso()
+                        )
+                        drive.uploadText(
+                            parentId = sessionFolderId,
+                            fileName = metaFileName,
+                            mimeType = "application/json",
+                            content = ExploreJsonCodec.serializeStepMetadata(stepMeta)
+                        )
+                    } finally {
+                        localPng.delete()
+                    }
+                }
+            }
+        }
+    }
+
     private suspend fun finishAndBuildResult(
         sessionId: String?,
         sessionFolderId: String?,
         totalSteps: Int,
+        totalExecutedActions: Int,
         endReason: String,
         isError: Boolean,
         wasCancelled: Boolean,
@@ -670,7 +891,7 @@ class ExploreSessionRunner(
             if (sessionId != null) {
                 logStore.finishSession(endedAtIso = nowIso(), reason = endReason)
                 if (sessionFolderId != null) {
-                    val uploadTimeoutMs = if (wasCancelled) 15_000L else 60_000L
+                    val uploadTimeoutMs = if (wasCancelled) CANCEL_UPLOAD_TIMEOUT_MS else 60_000L
                     logUploaded = withTimeoutOrNull(uploadTimeoutMs) {
                         runCatching {
                             drive.uploadText(
@@ -698,7 +919,8 @@ class ExploreSessionRunner(
             totalSteps = totalSteps,
             endReason = endReason,
             isError = isError,
-            logUploaded = logUploaded
+            logUploaded = logUploaded,
+            totalExecutedActions = totalExecutedActions
         )
     }
 
@@ -889,5 +1111,7 @@ class ExploreSessionRunner(
     companion object {
         private const val MAX_TRANSIENT_BACKOFF_MS = 60_000L
         private const val MAX_ACTION_PARSE_RETRIES = 3
+        private const val CANCEL_UPLOAD_TIMEOUT_MS = 15_000L
+        private const val VERIFICATION_UPLOAD_TIMEOUT_MS = 30_000L
     }
 }
