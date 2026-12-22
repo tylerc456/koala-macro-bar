@@ -10,13 +10,26 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.koalamacrobar.data.MacroRepository
+import com.koalamacrobar.explore.DriveAuthException
+import com.koalamacrobar.explore.DriveAuthManager
+import com.koalamacrobar.explore.DriveFolder
+import com.koalamacrobar.explore.ExploreConstants
+import com.koalamacrobar.explore.ExploreForegroundService
+import com.koalamacrobar.explore.ExploreJsonCodec
+import com.koalamacrobar.explore.ExploreLogStore
+import com.koalamacrobar.explore.ExplorePreferences
+import com.koalamacrobar.explore.ExploreSessionManager
+import com.koalamacrobar.explore.ExploreState
+import com.koalamacrobar.explore.GoogleDriveBridgeClient
 import com.koalamacrobar.overlay.FloatingOverlayService
 import com.koalamacrobar.service.MacroAccessibilityService
 import com.koalamacrobar.service.MacroExecutionBridge
@@ -32,12 +45,22 @@ class MainActivity : AppCompatActivity() {
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var repository: MacroRepository
+    private lateinit var explorePrefs: ExplorePreferences
+    private lateinit var driveAuthManager: DriveAuthManager
+    private lateinit var driveClient: GoogleDriveBridgeClient
 
     private lateinit var overlayStatusText: TextView
     private lateinit var a11yStatusText: TextView
     private lateinit var batteryStatusText: TextView
     private lateinit var notifStatusText: TextView
     private lateinit var toggleOverlayButton: Button
+    private lateinit var toggleExploreButton: Button
+    private lateinit var driveAccountStatusText: TextView
+    private lateinit var driveSignInOutButton: Button
+    private lateinit var driveReadOnlyCheckBox: CheckBox
+    private lateinit var driveFolderStatusText: TextView
+    private lateinit var exploreStatusText: TextView
+    private lateinit var exploreLogPathText: TextView
     private lateinit var jsonPathText: TextView
     private lateinit var jsonEditor: EditText
 
@@ -49,21 +72,60 @@ class MainActivity : AppCompatActivity() {
         refreshPermissionStatuses()
     }
 
+    private val googleSignInLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val parsed = driveAuthManager.parseSignInResult(result.data)
+        parsed.onSuccess { account ->
+            Toast.makeText(
+                this,
+                "Signed in as ${account.email ?: "Google account"}",
+                Toast.LENGTH_SHORT
+            ).show()
+            refreshExploreSetupUi()
+        }.onFailure { error ->
+            Toast.makeText(
+                this,
+                error.message ?: "Google Sign-In cancelled or failed.",
+                Toast.LENGTH_LONG
+            ).show()
+            refreshExploreSetupUi()
+        }
+    }
+
+    private val driveConsentRecoveryLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        refreshExploreSetupUi()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
         repository = MacroRepository.getInstance(this)
+        explorePrefs = ExplorePreferences(this)
+        driveAuthManager = DriveAuthManager(this, explorePrefs)
+        driveClient = GoogleDriveBridgeClient(tokenProvider = driveAuthManager)
 
         overlayStatusText = findViewById(R.id.tvOverlayStatus)
         a11yStatusText = findViewById(R.id.tvA11yStatus)
         batteryStatusText = findViewById(R.id.tvBatteryStatus)
         notifStatusText = findViewById(R.id.tvNotifStatus)
         toggleOverlayButton = findViewById(R.id.btnToggleOverlay)
+        toggleExploreButton = findViewById(R.id.btnToggleExplore)
+        driveAccountStatusText = findViewById(R.id.tvDriveAccountStatus)
+        driveSignInOutButton = findViewById(R.id.btnDriveSignInOut)
+        driveReadOnlyCheckBox = findViewById(R.id.cbDriveReadOnlyScope)
+        driveFolderStatusText = findViewById(R.id.tvDriveFolderStatus)
+        exploreStatusText = findViewById(R.id.tvExploreStatus)
+        exploreLogPathText = findViewById(R.id.tvExploreLogPath)
         jsonPathText = findViewById(R.id.tvJsonPath)
         jsonEditor = findViewById(R.id.etMacrosJson)
 
         jsonPathText.text = repository.getFilePath()
+        exploreLogPathText.text = "Local log: ${ExploreLogStore(filesDir).logFile.absolutePath}"
+        driveReadOnlyCheckBox.isChecked = explorePrefs.includeReadOnlyScope
 
         findViewById<Button>(R.id.btnGrantOverlay).setOnClickListener {
             openOverlaySettings()
@@ -91,6 +153,40 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.btnLaunchCalibration).setOnClickListener {
             startOverlayIfPermitted(startCalibration = true)
+        }
+
+        toggleExploreButton.setOnClickListener {
+            if (ExploreSessionManager.isRunning.value) {
+                ExploreForegroundService.stop(this)
+            } else {
+                confirmAndStartExplore()
+            }
+        }
+
+        driveSignInOutButton.setOnClickListener {
+            handleDriveSignInOut()
+        }
+
+        driveReadOnlyCheckBox.setOnCheckedChangeListener { _, isChecked ->
+            explorePrefs.includeReadOnlyScope = isChecked
+            refreshExploreSetupUi()
+            if (driveAuthManager.getLastSignedInAccount() != null &&
+                !driveAuthManager.isSignedInWithRequiredScopes()
+            ) {
+                Toast.makeText(
+                    this,
+                    "Tap Sign In to authorize the updated Drive scope.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        findViewById<Button>(R.id.btnPickOrCreateFolder).setOnClickListener {
+            openDriveFolderPicker()
+        }
+
+        findViewById<Button>(R.id.btnSetFolderId).setOnClickListener {
+            openManualFolderIdDialog()
         }
 
         findViewById<Button>(R.id.btnSaveJson).setOnClickListener {
@@ -130,6 +226,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshPermissionStatuses()
+        refreshExploreSetupUi()
         jsonEditor.setText(repository.readRawJson())
     }
 
@@ -152,6 +249,11 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             launch {
+                ExploreSessionManager.state.collectLatest { state ->
+                    renderExploreState(state)
+                }
+            }
+            launch {
                 MacroExecutionBridge.serviceConnected.collectLatest {
                     refreshPermissionStatuses()
                 }
@@ -164,6 +266,304 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun renderExploreState(state: ExploreState) {
+        when (state) {
+            is ExploreState.Running -> {
+                toggleExploreButton.text = getString(R.string.btn_stop_explore)
+                toggleExploreButton.setBackgroundResource(R.drawable.bg_stop_btn_active)
+                val detail = state.detail ?: state.phase
+                exploreStatusText.text =
+                    "Exploring — step ${state.step} (${state.sessionId}): $detail"
+                exploreStatusText.setTextColor(0xFF34D399.toInt())
+            }
+            is ExploreState.Ended -> {
+                toggleExploreButton.text = getString(R.string.btn_start_explore)
+                toggleExploreButton.setBackgroundResource(R.drawable.bg_explore_btn)
+                exploreStatusText.text =
+                    "Last session (${state.totalSteps} steps): ${state.reason}"
+                exploreStatusText.setTextColor(
+                    if (state.isError) 0xFFFBBF24.toInt() else 0xFFCBD5E1.toInt()
+                )
+            }
+            is ExploreState.Idle -> {
+                toggleExploreButton.text = getString(R.string.btn_start_explore)
+                toggleExploreButton.setBackgroundResource(R.drawable.bg_explore_btn)
+                val savedSummary = explorePrefs.lastSessionSummary
+                exploreStatusText.text = if (savedSummary != null) {
+                    "Last session: $savedSummary"
+                } else {
+                    "Explore status: Idle"
+                }
+                exploreStatusText.setTextColor(0xFFCBD5E1.toInt())
+            }
+        }
+    }
+
+    private fun confirmAndStartExplore() {
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(
+                this,
+                "Please enable 'Display over other apps' first.",
+                Toast.LENGTH_LONG
+            ).show()
+            openOverlaySettings()
+            return
+        }
+        if (!MacroExecutionBridge.isConnected()) {
+            Toast.makeText(
+                this,
+                "Enable Koala Macro Bar Runner in Accessibility Settings first.",
+                Toast.LENGTH_LONG
+            ).show()
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            return
+        }
+        if (!driveAuthManager.isSignedInWithRequiredScopes()) {
+            Toast.makeText(
+                this,
+                "Sign in to Google Drive first.",
+                Toast.LENGTH_LONG
+            ).show()
+            googleSignInLauncher.launch(driveAuthManager.getSignInIntent())
+            return
+        }
+        if (explorePrefs.bridgeFolderId.isNullOrBlank()) {
+            Toast.makeText(
+                this,
+                "Pick or create the 'Agent Bridge' folder first.",
+                Toast.LENGTH_LONG
+            ).show()
+            openDriveFolderPicker()
+            return
+        }
+
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Start Explore Mode?")
+            .setMessage(
+                "Run Explore Mode ONLY in a test project of the target app (such as Koala Sampler), " +
+                    "never on real work.\n\n" +
+                    "Folder: ${explorePrefs.bridgeFolderName}\n" +
+                    "Caps: 200 steps max, 4 hours max, 30 min poll timeout.\n" +
+                    "Tap STOP on the banner or floating bar at any time to end instantly."
+            )
+            .setPositiveButton("Start Explore") { _, _ ->
+                if (!FloatingOverlayService.isRunning.value) {
+                    FloatingOverlayService.start(this)
+                }
+                ExploreForegroundService.start(this)
+                Toast.makeText(
+                    this,
+                    "Explore Mode started — switch to your test project.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun handleDriveSignInOut() {
+        val signedIn = driveAuthManager.isSignedInWithRequiredScopes()
+        if (signedIn) {
+            uiScope.launch {
+                driveAuthManager.signOut()
+                Toast.makeText(this@MainActivity, "Signed out of Google Drive", Toast.LENGTH_SHORT)
+                    .show()
+                refreshExploreSetupUi()
+            }
+        } else {
+            googleSignInLauncher.launch(driveAuthManager.getSignInIntent())
+        }
+    }
+
+    private fun openDriveFolderPicker() {
+        if (!driveAuthManager.isSignedInWithRequiredScopes()) {
+            Toast.makeText(this, "Sign in to Google Drive first.", Toast.LENGTH_SHORT).show()
+            googleSignInLauncher.launch(driveAuthManager.getSignInIntent())
+            return
+        }
+
+        Toast.makeText(this, "Loading Google Drive folders...", Toast.LENGTH_SHORT).show()
+        uiScope.launch {
+            val result = runCatching { driveClient.listFolders(limit = 50) }
+            result.onSuccess { folders ->
+                showFolderSelectionDialog(folders)
+            }.onFailure { error ->
+                if (error is DriveAuthException && error.recoveryIntent != null) {
+                    driveConsentRecoveryLauncher.launch(error.recoveryIntent)
+                } else {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Could not list Drive folders: ${error.message}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+    }
+
+    private fun showFolderSelectionDialog(folders: List<DriveFolder>) {
+        // Put any exact "Agent Bridge" match at the top for quick selection.
+        val sorted = folders.sortedWith(
+            compareByDescending<DriveFolder> {
+                it.name.equals(ExploreConstants.DEFAULT_BRIDGE_FOLDER_NAME, ignoreCase = true)
+            }.thenBy { it.name.lowercase() }
+        )
+
+        val labels = ArrayList<String>(sorted.size + 1)
+        labels.add("+ Create \"${ExploreConstants.DEFAULT_BRIDGE_FOLDER_NAME}\" folder in My Drive")
+        for (folder in sorted) {
+            labels.add("${folder.name}  (${folder.id.take(10)}...)")
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Select Agent Bridge Folder")
+            .setItems(labels.toTypedArray()) { _, which ->
+                if (which == 0) {
+                    createDefaultBridgeFolder()
+                } else {
+                    val chosen = sorted[which - 1]
+                    explorePrefs.saveBridgeFolder(chosen)
+                    refreshExploreSetupUi()
+                    Toast.makeText(
+                        this,
+                        "Selected '${chosen.name}'",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun createDefaultBridgeFolder() {
+        uiScope.launch {
+            val result = runCatching {
+                driveClient.findOrCreateFolder(
+                    name = ExploreConstants.DEFAULT_BRIDGE_FOLDER_NAME,
+                    parentId = null
+                )
+            }
+            result.onSuccess { folder ->
+                explorePrefs.saveBridgeFolder(folder)
+                refreshExploreSetupUi()
+                Toast.makeText(
+                    this@MainActivity,
+                    "Using '${folder.name}' (${folder.id.take(10)}...)",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }.onFailure { error ->
+                if (error is DriveAuthException && error.recoveryIntent != null) {
+                    driveConsentRecoveryLauncher.launch(error.recoveryIntent)
+                } else {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Failed to create folder: ${error.message}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+    }
+
+    private fun openManualFolderIdDialog() {
+        val input = EditText(this).apply {
+            hint = "Folder ID or drive.google.com/drive/folders/..."
+            setText(explorePrefs.bridgeFolderId.orEmpty())
+            setSingleLine(true)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Set Agent Bridge Folder ID")
+            .setMessage("Paste a Google Drive folder ID or folder URL.")
+            .setView(input)
+            .setPositiveButton("Save") { _, _ ->
+                val folderId = ExploreJsonCodec.extractFolderId(input.text.toString())
+                if (folderId.isBlank()) {
+                    Toast.makeText(this, "Enter a valid Drive folder ID.", Toast.LENGTH_SHORT)
+                        .show()
+                    return@setPositiveButton
+                }
+                verifyAndSaveFolderId(folderId)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun verifyAndSaveFolderId(folderId: String) {
+        if (!driveAuthManager.isSignedInWithRequiredScopes()) {
+            explorePrefs.saveBridgeFolder(
+                DriveFolder(id = folderId, name = ExploreConstants.DEFAULT_BRIDGE_FOLDER_NAME)
+            )
+            refreshExploreSetupUi()
+            Toast.makeText(this, "Saved folder ID (sign in to verify).", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        uiScope.launch {
+            val result = runCatching { driveClient.getFolder(folderId) }
+            result.onSuccess { folder ->
+                explorePrefs.saveBridgeFolder(folder)
+                refreshExploreSetupUi()
+                Toast.makeText(
+                    this@MainActivity,
+                    "Verified '${folder.name}'",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }.onFailure { error ->
+                // Save anyway if user is using strict drive.file scope on an externally created ID,
+                // while surfacing the Drive response clearly.
+                explorePrefs.saveBridgeFolder(
+                    DriveFolder(id = folderId, name = ExploreConstants.DEFAULT_BRIDGE_FOLDER_NAME)
+                )
+                refreshExploreSetupUi()
+                Toast.makeText(
+                    this@MainActivity,
+                    "Saved ID (verify returned: ${error.message})",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun refreshExploreSetupUi() {
+        val signedIn = driveAuthManager.isSignedInWithRequiredScopes()
+        val email = driveAuthManager.getSignedInEmail()
+        if (signedIn) {
+            setStatusBadge(
+                driveAccountStatusText,
+                true,
+                email ?: "Signed in",
+                "Not signed in"
+            )
+            driveSignInOutButton.text = "Sign Out"
+        } else {
+            val statusLabel = if (email != null) {
+                "$email (re-authorize scope)"
+            } else {
+                "Not signed in"
+            }
+            setStatusBadge(driveAccountStatusText, false, "", statusLabel)
+            driveSignInOutButton.text = "Sign In"
+        }
+
+        val folderId = explorePrefs.bridgeFolderId
+        if (folderId != null) {
+            driveFolderStatusText.text = "${explorePrefs.bridgeFolderName} ($folderId)"
+            driveFolderStatusText.setTextColor(0xFF34D399.toInt())
+        } else {
+            driveFolderStatusText.text = "Not selected — pick or create 'Agent Bridge'"
+            driveFolderStatusText.setTextColor(0xFFFBBF24.toInt())
+        }
+
+        renderExploreState(ExploreSessionManager.state.value)
     }
 
     private fun startOverlayIfPermitted(startCalibration: Boolean) {

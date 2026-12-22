@@ -30,6 +30,11 @@ import com.koalamacrobar.R
 import com.koalamacrobar.data.MacroConfig
 import com.koalamacrobar.data.MacroDefinition
 import com.koalamacrobar.data.MacroRepository
+import com.koalamacrobar.explore.DriveAuthManager
+import com.koalamacrobar.explore.ExploreForegroundService
+import com.koalamacrobar.explore.ExplorePreferences
+import com.koalamacrobar.explore.ExploreSessionManager
+import com.koalamacrobar.explore.ExploreState
 import com.koalamacrobar.service.MacroExecutionBridge
 import com.koalamacrobar.service.MacroRunState
 import kotlinx.coroutines.CoroutineScope
@@ -50,12 +55,15 @@ class FloatingOverlayService : Service() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var repository: MacroRepository
+    private lateinit var explorePrefs: ExplorePreferences
+    private lateinit var driveAuthManager: DriveAuthManager
 
     private var rootView: View? = null
     private var pillContainer: View? = null
     private var minimizedBubble: View? = null
     private var macroButtonsContainer: LinearLayout? = null
     private var statusBadge: TextView? = null
+    private var exploreButton: Button? = null
     private var stopButton: Button? = null
     private var accessibilityDot: View? = null
     private var layoutParams: WindowManager.LayoutParams? = null
@@ -67,6 +75,8 @@ class FloatingOverlayService : Service() {
         super.onCreate()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         repository = MacroRepository.getInstance(this)
+        explorePrefs = ExplorePreferences(this)
+        driveAuthManager = DriveAuthManager(this, explorePrefs)
         ensureNotificationChannel()
     }
 
@@ -161,6 +171,7 @@ class FloatingOverlayService : Service() {
         minimizedBubble = view.findViewById(R.id.pillMinimizedBubble)
         macroButtonsContainer = view.findViewById(R.id.macroButtonsContainer)
         statusBadge = view.findViewById(R.id.tvPillStatus)
+        exploreButton = view.findViewById(R.id.btnPillExplore)
         stopButton = view.findViewById(R.id.btnPillStop)
         accessibilityDot = view.findViewById(R.id.viewA11yDot)
 
@@ -195,8 +206,13 @@ class FloatingOverlayService : Service() {
             openCalibrationMode()
         }
 
+        exploreButton?.setOnClickListener {
+            handleExploreButtonClick()
+        }
+
         stopButton?.setOnClickListener {
             MacroExecutionBridge.stopMacro()
+            ExploreForegroundService.stop(this)
         }
 
         windowManager.addView(view, params)
@@ -204,7 +220,7 @@ class FloatingOverlayService : Service() {
         layoutParams = params
 
         renderMacroButtons(repository.currentConfig, MacroExecutionBridge.runState.value)
-        renderRunState(MacroExecutionBridge.runState.value)
+        renderStatusControls(MacroExecutionBridge.runState.value, ExploreSessionManager.state.value)
         renderAccessibilityDot(MacroExecutionBridge.serviceConnected.value)
     }
 
@@ -217,8 +233,14 @@ class FloatingOverlayService : Service() {
 
         serviceScope.launch {
             MacroExecutionBridge.runState.collectLatest { state ->
-                renderRunState(state)
+                renderStatusControls(state, ExploreSessionManager.state.value)
                 renderMacroButtons(repository.currentConfig, state)
+            }
+        }
+
+        serviceScope.launch {
+            ExploreSessionManager.state.collectLatest { exploreState ->
+                renderStatusControls(MacroExecutionBridge.runState.value, exploreState)
             }
         }
 
@@ -286,6 +308,14 @@ class FloatingOverlayService : Service() {
     }
 
     private fun triggerMacro(macro: MacroDefinition) {
+        if (ExploreSessionManager.isRunning.value) {
+            Toast.makeText(
+                this,
+                "Explore Mode is active — tap STOP to end it first.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
         val result = MacroExecutionBridge.runMacro(macro, repository.currentConfig)
         result.onFailure { error ->
             Toast.makeText(
@@ -296,11 +326,63 @@ class FloatingOverlayService : Service() {
         }
     }
 
-    private fun renderRunState(state: MacroRunState) {
+    private fun handleExploreButtonClick() {
+        if (ExploreSessionManager.isRunning.value) {
+            Toast.makeText(
+                this,
+                "Explore Mode is running — tap STOP to end.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        if (!MacroExecutionBridge.isConnected()) {
+            Toast.makeText(
+                this,
+                "Enable Koala Macro Bar Runner in Accessibility Settings first.",
+                Toast.LENGTH_LONG
+            ).show()
+            openDashboard()
+            return
+        }
+        if (!driveAuthManager.isSignedInWithRequiredScopes() || explorePrefs.bridgeFolderId.isNullOrBlank()) {
+            Toast.makeText(
+                this,
+                "Configure Google Drive & 'Agent Bridge' folder in the dashboard first.",
+                Toast.LENGTH_LONG
+            ).show()
+            openDashboard()
+            return
+        }
+        ExploreForegroundService.start(this)
+    }
+
+    private fun openDashboard() {
+        val intent = Intent(this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        startActivity(intent)
+    }
+
+    private fun renderStatusControls(macroState: MacroRunState, exploreState: ExploreState) {
         val badge = statusBadge ?: return
         val stop = stopButton ?: return
+        val explore = exploreButton
 
-        when (state) {
+        val exploring = exploreState is ExploreState.Running
+        explore?.setBackgroundResource(
+            if (exploring) R.drawable.bg_explore_btn_running else R.drawable.bg_explore_btn
+        )
+
+        if (exploring) {
+            val runningExplore = exploreState as ExploreState.Running
+            badge.visibility = View.VISIBLE
+            badge.text = "EXP ${runningExplore.step}"
+            badge.setTextColor(0xFF34D399.toInt())
+            stop.setBackgroundResource(R.drawable.bg_stop_btn_active)
+            stop.alpha = 1.0f
+            return
+        }
+
+        when (macroState) {
             is MacroRunState.Idle -> {
                 badge.visibility = View.GONE
                 stop.setBackgroundResource(R.drawable.bg_stop_btn_idle)
@@ -308,7 +390,7 @@ class FloatingOverlayService : Service() {
             }
             is MacroRunState.Running -> {
                 badge.visibility = View.VISIBLE
-                badge.text = "${state.currentStep}/${state.totalSteps}"
+                badge.text = "${macroState.currentStep}/${macroState.totalSteps}"
                 badge.setTextColor(0xFF38BDF8.toInt())
                 stop.setBackgroundResource(R.drawable.bg_stop_btn_active)
                 stop.alpha = 1.0f
@@ -333,7 +415,7 @@ class FloatingOverlayService : Service() {
                 badge.setTextColor(0xFFFBBF24.toInt())
                 stop.setBackgroundResource(R.drawable.bg_stop_btn_idle)
                 stop.alpha = 0.78f
-                Toast.makeText(this, state.message, Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, macroState.message, Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -358,6 +440,7 @@ class FloatingOverlayService : Service() {
     private fun openCalibrationMode() {
         if (calibrationController?.isShowing == true) return
         MacroExecutionBridge.stopMacro()
+        ExploreForegroundService.stop(this)
         rootView?.visibility = View.GONE
 
         val controller = CalibrationOverlayController(
@@ -434,6 +517,7 @@ class FloatingOverlayService : Service() {
 
     private fun stopEverythingAndSelf() {
         MacroExecutionBridge.stopMacro()
+        ExploreForegroundService.stop(this)
         calibrationController?.dismiss()
         calibrationController = null
         removeOverlayView()

@@ -5,6 +5,7 @@ import com.koalamacrobar.data.MacroDefinition
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
 import java.lang.ref.WeakReference
 
 sealed interface MacroRunState {
@@ -78,5 +79,49 @@ object MacroExecutionBridge {
     fun stopMacro() {
         serviceRef?.get()?.stopCurrentMacro()
             ?: run { _runState.value = MacroRunState.Idle }
+    }
+
+    suspend fun captureScreenshot(outputFile: File): Result<CapturedScreenshot> {
+        val service = serviceRef?.get()
+            ?: return Result.failure(
+                IllegalStateException("Enable Koala Macro Bar in Accessibility Settings first.")
+            )
+        return service.captureScreenshot(outputFile)
+    }
+
+    suspend fun dispatchTap(x: Float, y: Float, durationMs: Long = 50L): Result<Unit> {
+        val service = serviceRef?.get()
+            ?: return Result.failure(
+                IllegalStateException("Accessibility service is not connected.")
+            )
+        return if (service.dispatchSingleTap(x, y, durationMs)) {
+            Result.success(Unit)
+        } else {
+            Result.failure(IllegalStateException("Tap gesture at ($x, $y) was cancelled."))
+        }
+    }
+
+    suspend fun dispatchLongPress(x: Float, y: Float, durationMs: Long = 700L): Result<Unit> {
+        val service = serviceRef?.get()
+            ?: return Result.failure(
+                IllegalStateException("Accessibility service is not connected.")
+            )
+        return if (service.dispatchLongPress(x, y, durationMs)) {
+            Result.success(Unit)
+        } else {
+            Result.failure(IllegalStateException("Long press gesture at ($x, $y) was cancelled."))
+        }
+    }
+
+    suspend fun performBack(): Result<Unit> {
+        val service = serviceRef?.get()
+            ?: return Result.failure(
+                IllegalStateException("Accessibility service is not connected.")
+            )
+        return if (service.performBackAction()) {
+            Result.success(Unit)
+        } else {
+            Result.failure(IllegalStateException("Global back action failed."))
+        }
     }
 }

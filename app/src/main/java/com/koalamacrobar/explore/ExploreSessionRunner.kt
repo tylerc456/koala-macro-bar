@@ -1,0 +1,795 @@
+package com.koalamacrobar.explore
+
+import com.koalamacrobar.service.CapturedScreenshot
+import com.koalamacrobar.service.MacroExecutionBridge
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+import java.io.IOException
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import kotlin.math.min
+
+interface ExploreDeviceController {
+    suspend fun captureScreenshot(outputFile: File): Result<CapturedScreenshot>
+    suspend fun performTap(xPx: Float, yPx: Float): Result<Unit>
+    suspend fun performLongPress(xPx: Float, yPx: Float): Result<Unit>
+    suspend fun performBack(): Result<Unit>
+}
+
+object AccessibilityExploreDeviceController : ExploreDeviceController {
+    override suspend fun captureScreenshot(outputFile: File): Result<CapturedScreenshot> =
+        MacroExecutionBridge.captureScreenshot(outputFile)
+
+    override suspend fun performTap(xPx: Float, yPx: Float): Result<Unit> =
+        MacroExecutionBridge.dispatchTap(xPx, yPx, ExploreConstants.TAP_DURATION_MS)
+
+    override suspend fun performLongPress(xPx: Float, yPx: Float): Result<Unit> =
+        MacroExecutionBridge.dispatchLongPress(xPx, yPx, ExploreConstants.LONG_PRESS_DURATION_MS)
+
+    override suspend fun performBack(): Result<Unit> =
+        MacroExecutionBridge.performBack()
+}
+
+data class ExploreRunConfig(
+    val bridgeFolderId: String,
+    val maxSteps: Int = ExploreConstants.MAX_STEPS,
+    val maxDurationMs: Long = ExploreConstants.MAX_DURATION_MS,
+    val pollIntervalMs: Long = ExploreConstants.POLL_INTERVAL_MS,
+    val pollTimeoutMs: Long = ExploreConstants.POLL_TIMEOUT_MS,
+    val maxUploadRetryWindowMs: Long = 10L * 60L * 1000L
+)
+
+data class ExploreSessionResult(
+    val sessionId: String?,
+    val totalSteps: Int,
+    val endReason: String,
+    val isError: Boolean,
+    val logUploaded: Boolean
+)
+
+/**
+ * Pure coordinator for an autonomous Explore Mode session.
+ * Makes NO decisions about where to tap — only captures screenshots, uploads them to Drive,
+ * polls for external agent instructions (`step-NNN-action.json`), executes gestures, and
+ * records an auditable local + Drive `explore-log.json`.
+ */
+class ExploreSessionRunner(
+    private val device: ExploreDeviceController,
+    private val drive: ExploreDriveGateway,
+    private val logStore: ExploreLogStore,
+    private val tempDir: File,
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val nowIso: () -> String = { Instant.ofEpochMilli(nowMs()).toString() },
+    private val sessionFolderNameFormatter: (Long) -> String = { epochMs ->
+        DateTimeFormatter.ofPattern("yyyy-MM-dd-HHmm", Locale.US)
+            .withZone(ZoneId.systemDefault())
+            .format(Instant.ofEpochMilli(epochMs))
+    },
+    private val sleepFn: suspend (Long) -> Unit = { ms -> delay(ms) }
+) {
+
+    suspend fun run(
+        config: ExploreRunConfig,
+        onState: (ExploreState) -> Unit
+    ): ExploreSessionResult {
+        val sessionStartMs = nowMs()
+        val deadlineMs = sessionStartMs + config.maxDurationMs
+        val baseSessionName = sessionFolderNameFormatter(sessionStartMs)
+
+        var sessionId: String? = null
+        var sessionFolderId: String? = null
+        var currentStep = 0
+        var endReason = "Session ended"
+        var isError = false
+        var wasCancelled = false
+        var logUploaded = false
+
+        tempDir.mkdirs()
+
+        try {
+            onState(
+                ExploreState.Running(
+                    sessionId = baseSessionName,
+                    step = 0,
+                    phase = "Preparing Drive folders"
+                )
+            )
+
+            val exploreFolder = runWithTransientRetry(
+                deadlineMs = deadlineMs,
+                maxWindowMs = config.maxUploadRetryWindowMs,
+                onRetry = { msg ->
+                    onState(
+                        ExploreState.Running(
+                            sessionId = baseSessionName,
+                            step = 0,
+                            phase = "Preparing Drive folders",
+                            detail = msg
+                        )
+                    )
+                }
+            ) {
+                drive.findOrCreateFolder(
+                    name = ExploreConstants.EXPLORE_SUBFOLDER_NAME,
+                    parentId = config.bridgeFolderId
+                )
+            }
+
+            val sessionFolder = runWithTransientRetry(
+                deadlineMs = deadlineMs,
+                maxWindowMs = config.maxUploadRetryWindowMs,
+                onRetry = { msg ->
+                    onState(
+                        ExploreState.Running(
+                            sessionId = baseSessionName,
+                            step = 0,
+                            phase = "Creating session folder",
+                            detail = msg
+                        )
+                    )
+                }
+            ) {
+                drive.createUniqueSessionFolder(
+                    exploreFolderId = exploreFolder.id,
+                    baseName = baseSessionName
+                )
+            }
+
+            sessionFolderId = sessionFolder.id
+            sessionId = sessionFolder.name
+            logStore.startSession(sessionId = sessionFolder.name, startedAtIso = nowIso())
+
+            var lastAction = "start"
+
+            for (step in 1..config.maxSteps) {
+                currentCoroutineContext().ensureActive()
+                if (nowMs() >= deadlineMs) {
+                    endReason = "Maximum session duration (${formatDurationCap(config.maxDurationMs)}) reached"
+                    logStore.recordStep(
+                        ExploreLogEntry(
+                            step = step,
+                            action = "cap_duration",
+                            reason = endReason,
+                            timestamp = nowIso(),
+                            status = "ended"
+                        )
+                    )
+                    break
+                }
+
+                currentStep = step
+                onState(
+                    ExploreState.Running(
+                        sessionId = sessionFolder.name,
+                        step = step,
+                        phase = "Capturing screenshot",
+                        lastAction = lastAction
+                    )
+                )
+
+                val pngFileName = ExploreJsonCodec.stepScreenshotFileName(step)
+                val metaFileName = ExploreJsonCodec.stepMetadataFileName(step)
+                val actionFileName = ExploreJsonCodec.stepActionFileName(step)
+                val localPng = File(tempDir, pngFileName)
+
+                val captured = device.captureScreenshot(localPng).getOrElse { err ->
+                    isError = true
+                    endReason = "Screenshot capture failed at step $step: ${err.message}"
+                    logStore.recordStep(
+                        ExploreLogEntry(
+                            step = step,
+                            action = "capture_error",
+                            reason = endReason,
+                            timestamp = nowIso(),
+                            status = "error"
+                        )
+                    )
+                    return@run finishAndBuildResult(
+                        sessionId = sessionId,
+                        sessionFolderId = sessionFolderId,
+                        totalSteps = currentStep,
+                        endReason = endReason,
+                        isError = true,
+                        wasCancelled = false,
+                        onState = onState
+                    )
+                }
+
+                try {
+                    onState(
+                        ExploreState.Running(
+                            sessionId = sessionFolder.name,
+                            step = step,
+                            phase = "Uploading $pngFileName",
+                            lastAction = lastAction
+                        )
+                    )
+
+                    // Upload screenshot first so the agent always finds it ready when step-NNN.json appears.
+                    runWithTransientRetry(
+                        deadlineMs = deadlineMs,
+                        maxWindowMs = config.maxUploadRetryWindowMs,
+                        onRetry = { msg ->
+                            onState(
+                                ExploreState.Running(
+                                    sessionId = sessionFolder.name,
+                                    step = step,
+                                    phase = "Uploading $pngFileName",
+                                    lastAction = lastAction,
+                                    detail = msg
+                                )
+                            )
+                        }
+                    ) {
+                        drive.uploadFile(
+                            parentId = sessionFolder.id,
+                            fileName = pngFileName,
+                            mimeType = "image/png",
+                            file = captured.file
+                        )
+                    }
+
+                    val stepMeta = ExploreStepMetadata(
+                        step = step,
+                        screenW = captured.width,
+                        screenH = captured.height,
+                        lastAction = lastAction,
+                        timestamp = nowIso()
+                    )
+                    val metaJson = ExploreJsonCodec.serializeStepMetadata(stepMeta)
+
+                    onState(
+                        ExploreState.Running(
+                            sessionId = sessionFolder.name,
+                            step = step,
+                            phase = "Uploading $metaFileName",
+                            lastAction = lastAction
+                        )
+                    )
+
+                    runWithTransientRetry(
+                        deadlineMs = deadlineMs,
+                        maxWindowMs = config.maxUploadRetryWindowMs,
+                        onRetry = { msg ->
+                            onState(
+                                ExploreState.Running(
+                                    sessionId = sessionFolder.name,
+                                    step = step,
+                                    phase = "Uploading $metaFileName",
+                                    lastAction = lastAction,
+                                    detail = msg
+                                )
+                            )
+                        }
+                    ) {
+                        drive.uploadText(
+                            parentId = sessionFolder.id,
+                            fileName = metaFileName,
+                            mimeType = "application/json",
+                            content = metaJson
+                        )
+                    }
+                } finally {
+                    // Keep app cache clean over long overnight runs.
+                    localPng.delete()
+                }
+
+                // Poll for step-NNN-action.json
+                val pollOutcome = pollForAction(
+                    sessionFolderId = sessionFolder.id,
+                    sessionName = sessionFolder.name,
+                    step = step,
+                    actionFileName = actionFileName,
+                    lastAction = lastAction,
+                    deadlineMs = deadlineMs,
+                    pollIntervalMs = config.pollIntervalMs,
+                    pollTimeoutMs = config.pollTimeoutMs,
+                    onState = onState
+                )
+
+                val action = when (pollOutcome) {
+                    is PollOutcome.Received -> pollOutcome.action
+                    is PollOutcome.TimedOut -> {
+                        endReason = pollOutcome.reason
+                        isError = false
+                        logStore.recordStep(
+                            ExploreLogEntry(
+                                step = step,
+                                action = "poll_timeout",
+                                reason = endReason,
+                                screenW = captured.width,
+                                screenH = captured.height,
+                                timestamp = nowIso(),
+                                status = "timeout"
+                            )
+                        )
+                        break
+                    }
+                    is PollOutcome.DurationCapReached -> {
+                        endReason = pollOutcome.reason
+                        isError = false
+                        logStore.recordStep(
+                            ExploreLogEntry(
+                                step = step,
+                                action = "cap_duration",
+                                reason = endReason,
+                                screenW = captured.width,
+                                screenH = captured.height,
+                                timestamp = nowIso(),
+                                status = "ended"
+                            )
+                        )
+                        break
+                    }
+                    is PollOutcome.FatalError -> {
+                        endReason = pollOutcome.reason
+                        isError = true
+                        logStore.recordStep(
+                            ExploreLogEntry(
+                                step = step,
+                                action = "poll_error",
+                                reason = endReason,
+                                screenW = captured.width,
+                                screenH = captured.height,
+                                timestamp = nowIso(),
+                                status = "error"
+                            )
+                        )
+                        break
+                    }
+                }
+
+                // Execute received instruction
+                when (action.action) {
+                    ExploreActionType.DONE -> {
+                        endReason = action.reason?.let { "Completed by agent: $it" }
+                            ?: "Completed by agent (done)"
+                        logStore.recordStep(
+                            ExploreLogEntry(
+                                step = step,
+                                action = action.action.wireValue,
+                                element = action.element,
+                                reason = action.reason,
+                                screenW = captured.width,
+                                screenH = captured.height,
+                                timestamp = nowIso(),
+                                status = "done"
+                            )
+                        )
+                        break
+                    }
+
+                    ExploreActionType.STOP -> {
+                        endReason = action.reason?.let { "Stopped by agent: $it" }
+                            ?: "Stopped by agent (stop)"
+                        logStore.recordStep(
+                            ExploreLogEntry(
+                                step = step,
+                                action = action.action.wireValue,
+                                element = action.element,
+                                reason = action.reason,
+                                screenW = captured.width,
+                                screenH = captured.height,
+                                timestamp = nowIso(),
+                                status = "stopped"
+                            )
+                        )
+                        break
+                    }
+
+                    ExploreActionType.TAP -> {
+                        val px = ExploreJsonCodec.normalizedToPixel(action.x!!, captured.width)
+                        val py = ExploreJsonCodec.normalizedToPixel(action.y!!, captured.height)
+                        onState(
+                            ExploreState.Running(
+                                sessionId = sessionFolder.name,
+                                step = step,
+                                phase = "Executing ${action.formatLastAction()}",
+                                lastAction = lastAction
+                            )
+                        )
+                        val execResult = device.performTap(px, py)
+                        logStore.recordStep(
+                            ExploreLogEntry(
+                                step = step,
+                                action = action.action.wireValue,
+                                element = action.element,
+                                reason = action.reason,
+                                x = action.x,
+                                y = action.y,
+                                screenW = captured.width,
+                                screenH = captured.height,
+                                timestamp = nowIso(),
+                                status = if (execResult.isSuccess) "ok" else "gesture_failed"
+                            )
+                        )
+                        if (execResult.isFailure) {
+                            isError = true
+                            endReason = "Tap failed at step $step: ${execResult.exceptionOrNull()?.message}"
+                            break
+                        }
+                        lastAction = action.formatLastAction()
+                    }
+
+                    ExploreActionType.LONG_PRESS -> {
+                        val px = ExploreJsonCodec.normalizedToPixel(action.x!!, captured.width)
+                        val py = ExploreJsonCodec.normalizedToPixel(action.y!!, captured.height)
+                        onState(
+                            ExploreState.Running(
+                                sessionId = sessionFolder.name,
+                                step = step,
+                                phase = "Executing ${action.formatLastAction()}",
+                                lastAction = lastAction
+                            )
+                        )
+                        val execResult = device.performLongPress(px, py)
+                        logStore.recordStep(
+                            ExploreLogEntry(
+                                step = step,
+                                action = action.action.wireValue,
+                                element = action.element,
+                                reason = action.reason,
+                                x = action.x,
+                                y = action.y,
+                                screenW = captured.width,
+                                screenH = captured.height,
+                                timestamp = nowIso(),
+                                status = if (execResult.isSuccess) "ok" else "gesture_failed"
+                            )
+                        )
+                        if (execResult.isFailure) {
+                            isError = true
+                            endReason =
+                                "Long press failed at step $step: ${execResult.exceptionOrNull()?.message}"
+                            break
+                        }
+                        lastAction = action.formatLastAction()
+                    }
+
+                    ExploreActionType.BACK -> {
+                        onState(
+                            ExploreState.Running(
+                                sessionId = sessionFolder.name,
+                                step = step,
+                                phase = "Executing back",
+                                lastAction = lastAction
+                            )
+                        )
+                        val execResult = device.performBack()
+                        logStore.recordStep(
+                            ExploreLogEntry(
+                                step = step,
+                                action = action.action.wireValue,
+                                element = action.element,
+                                reason = action.reason,
+                                screenW = captured.width,
+                                screenH = captured.height,
+                                timestamp = nowIso(),
+                                status = if (execResult.isSuccess) "ok" else "gesture_failed"
+                            )
+                        )
+                        if (execResult.isFailure) {
+                            isError = true
+                            endReason = "Back action failed at step $step: ${execResult.exceptionOrNull()?.message}"
+                            break
+                        }
+                        lastAction = action.formatLastAction()
+                    }
+                }
+
+                if (step >= config.maxSteps) {
+                    endReason = "Reached maximum step cap (${config.maxSteps} steps)"
+                    break
+                }
+
+                if (action.delayAfterMs > 0L) {
+                    val remainingCapMs = (deadlineMs - nowMs()).coerceAtLeast(0L)
+                    if (remainingCapMs == 0L) {
+                        endReason =
+                            "Maximum session duration (${formatDurationCap(config.maxDurationMs)}) reached"
+                        break
+                    }
+                    sleepFn(min(action.delayAfterMs, remainingCapMs))
+                }
+            }
+        } catch (_: CancellationException) {
+            wasCancelled = true
+            endReason = "Stopped by user"
+            if (sessionId != null) {
+                logStore.recordStep(
+                    ExploreLogEntry(
+                        step = currentStep,
+                        action = "user_stop",
+                        reason = endReason,
+                        timestamp = nowIso(),
+                        status = "stopped"
+                    )
+                )
+            }
+        } catch (e: SessionDeadlineExceededException) {
+            endReason = e.message ?: "Maximum session duration reached"
+            isError = false
+        } catch (e: DriveAuthException) {
+            isError = true
+            endReason = e.message ?: "Google Drive authentication failed"
+            if (sessionId != null) {
+                logStore.recordStep(
+                    ExploreLogEntry(
+                        step = currentStep,
+                        action = "auth_error",
+                        reason = endReason,
+                        timestamp = nowIso(),
+                        status = "error"
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            isError = true
+            endReason = e.message ?: "Explore session failed unexpectedly"
+            if (sessionId != null) {
+                logStore.recordStep(
+                    ExploreLogEntry(
+                        step = currentStep,
+                        action = "error",
+                        reason = endReason,
+                        timestamp = nowIso(),
+                        status = "error"
+                    )
+                )
+            }
+        }
+
+        return finishAndBuildResult(
+            sessionId = sessionId,
+            sessionFolderId = sessionFolderId,
+            totalSteps = currentStep,
+            endReason = endReason,
+            isError = isError,
+            wasCancelled = wasCancelled,
+            onState = onState
+        )
+    }
+
+    private suspend fun finishAndBuildResult(
+        sessionId: String?,
+        sessionFolderId: String?,
+        totalSteps: Int,
+        endReason: String,
+        isError: Boolean,
+        wasCancelled: Boolean,
+        onState: (ExploreState) -> Unit
+    ): ExploreSessionResult {
+        var logUploaded = false
+        withContext(NonCancellable) {
+            if (sessionId != null) {
+                logStore.finishSession(endedAtIso = nowIso(), reason = endReason)
+                if (sessionFolderId != null) {
+                    val uploadTimeoutMs = if (wasCancelled) 15_000L else 60_000L
+                    logUploaded = withTimeoutOrNull(uploadTimeoutMs) {
+                        runCatching {
+                            drive.uploadText(
+                                parentId = sessionFolderId,
+                                fileName = ExploreConstants.EXPLORE_LOG_FILE_NAME,
+                                mimeType = "application/json",
+                                content = logStore.serializeCurrentLog()
+                            )
+                        }.isSuccess
+                    } ?: false
+                }
+            }
+            cleanupTempDir()
+            onState(
+                ExploreState.Ended(
+                    sessionId = sessionId,
+                    totalSteps = totalSteps,
+                    reason = endReason,
+                    isError = isError
+                )
+            )
+        }
+        return ExploreSessionResult(
+            sessionId = sessionId,
+            totalSteps = totalSteps,
+            endReason = endReason,
+            isError = isError,
+            logUploaded = logUploaded
+        )
+    }
+
+    private sealed interface PollOutcome {
+        data class Received(val action: ExploreAction) : PollOutcome
+        data class TimedOut(val reason: String) : PollOutcome
+        data class DurationCapReached(val reason: String) : PollOutcome
+        data class FatalError(val reason: String) : PollOutcome
+    }
+
+    private suspend fun pollForAction(
+        sessionFolderId: String,
+        sessionName: String,
+        step: Int,
+        actionFileName: String,
+        lastAction: String,
+        deadlineMs: Long,
+        pollIntervalMs: Long,
+        pollTimeoutMs: Long,
+        onState: (ExploreState) -> Unit
+    ): PollOutcome {
+        val pollStartMs = nowMs()
+        val pollDeadlineMs = pollStartMs + pollTimeoutMs
+        var consecutiveErrors = 0
+        var parseRetries = 0
+
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val now = nowMs()
+            if (now >= deadlineMs) {
+                return PollOutcome.DurationCapReached(
+                    "Maximum session duration reached while waiting for $actionFileName"
+                )
+            }
+            if (now >= pollDeadlineMs) {
+                val mins = (pollTimeoutMs / 60_000L).coerceAtLeast(1L)
+                return PollOutcome.TimedOut(
+                    "Poll timeout: no $actionFileName received within $mins minutes"
+                )
+            }
+
+            onState(
+                ExploreState.Running(
+                    sessionId = sessionName,
+                    step = step,
+                    phase = "Waiting for $actionFileName",
+                    lastAction = lastAction,
+                    detail = if (consecutiveErrors > 0) "Drive error, retrying..." else null
+                )
+            )
+
+            try {
+                val actionFile = drive.findFileByName(sessionFolderId, actionFileName)
+                if (actionFile != null) {
+                    val rawJson = drive.downloadText(actionFile.id)
+                    try {
+                        val parsed = ExploreJsonCodec.parseAction(rawJson)
+                        return PollOutcome.Received(parsed)
+                    } catch (parseError: Exception) {
+                        parseRetries++
+                        if (parseRetries >= MAX_ACTION_PARSE_RETRIES) {
+                            return PollOutcome.FatalError(
+                                "Invalid $actionFileName: ${parseError.message}"
+                            )
+                        }
+                        // File may still be syncing/flushing; wait briefly and re-read.
+                        val waitMs = min(2_000L, (min(deadlineMs, pollDeadlineMs) - nowMs()).coerceAtLeast(0L))
+                        if (waitMs > 0L) sleepFn(waitMs)
+                        continue
+                    }
+                }
+                consecutiveErrors = 0
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DriveAuthException) {
+                return PollOutcome.FatalError(e.message ?: "Google Drive auth error")
+            } catch (e: DriveHttpException) {
+                if (!e.isRetryable) {
+                    return PollOutcome.FatalError(e.message ?: "Drive API HTTP ${e.statusCode}")
+                }
+                consecutiveErrors++
+                val backoffMs = computeBackoffMs(pollIntervalMs, consecutiveErrors, e.retryAfterSeconds)
+                onState(
+                    ExploreState.Running(
+                        sessionId = sessionName,
+                        step = step,
+                        phase = "Waiting for $actionFileName",
+                        lastAction = lastAction,
+                        detail = "Drive HTTP ${e.statusCode}, retrying in ${backoffMs / 1000}s"
+                    )
+                )
+                val remaining = (min(deadlineMs, pollDeadlineMs) - nowMs()).coerceAtLeast(0L)
+                if (remaining == 0L) continue
+                sleepFn(min(backoffMs, remaining))
+                continue
+            } catch (e: IOException) {
+                consecutiveErrors++
+                val backoffMs = computeBackoffMs(pollIntervalMs, consecutiveErrors, null)
+                onState(
+                    ExploreState.Running(
+                        sessionId = sessionName,
+                        step = step,
+                        phase = "Waiting for $actionFileName",
+                        lastAction = lastAction,
+                        detail = "Network error, retrying in ${backoffMs / 1000}s"
+                    )
+                )
+                val remaining = (min(deadlineMs, pollDeadlineMs) - nowMs()).coerceAtLeast(0L)
+                if (remaining == 0L) continue
+                sleepFn(min(backoffMs, remaining))
+                continue
+            }
+
+            val remaining = (min(deadlineMs, pollDeadlineMs) - nowMs()).coerceAtLeast(0L)
+            if (remaining == 0L) continue
+            sleepFn(min(pollIntervalMs, remaining))
+        }
+    }
+
+    private suspend fun <T> runWithTransientRetry(
+        deadlineMs: Long,
+        maxWindowMs: Long,
+        onRetry: (String) -> Unit,
+        block: suspend () -> T
+    ): T {
+        val windowEndMs = min(deadlineMs, nowMs() + maxWindowMs)
+        var attempt = 0
+
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            if (nowMs() >= deadlineMs) {
+                throw SessionDeadlineExceededException("Maximum session duration reached during Drive upload")
+            }
+            attempt++
+            try {
+                return block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DriveAuthException) {
+                throw e
+            } catch (e: DriveHttpException) {
+                if (!e.isRetryable || nowMs() >= windowEndMs) {
+                    throw e
+                }
+                val waitMs = min(
+                    computeBackoffMs(2_000L, attempt, e.retryAfterSeconds),
+                    (windowEndMs - nowMs()).coerceAtLeast(0L)
+                )
+                if (waitMs <= 0L) throw e
+                onRetry("Drive HTTP ${e.statusCode}, retrying in ${waitMs / 1000}s...")
+                sleepFn(waitMs)
+            } catch (e: IOException) {
+                if (nowMs() >= windowEndMs) {
+                    throw e
+                }
+                val waitMs = min(
+                    computeBackoffMs(2_000L, attempt, null),
+                    (windowEndMs - nowMs()).coerceAtLeast(0L)
+                )
+                if (waitMs <= 0L) throw e
+                onRetry("Network error, retrying in ${waitMs / 1000}s...")
+                sleepFn(waitMs)
+            }
+        }
+    }
+
+    private fun computeBackoffMs(baseMs: Long, attempt: Int, retryAfterSeconds: Long?): Long {
+        if (retryAfterSeconds != null && retryAfterSeconds > 0L) {
+            return min(retryAfterSeconds * 1000L, MAX_TRANSIENT_BACKOFF_MS)
+        }
+        val shift = (attempt - 1).coerceIn(0, 6)
+        return min(baseMs shl shift, MAX_TRANSIENT_BACKOFF_MS)
+    }
+
+    private fun formatDurationCap(ms: Long): String {
+        val hours = ms / (60L * 60L * 1000L)
+        return if (hours >= 1L) "${hours}h" else "${ms / 60_000L}m"
+    }
+
+    private fun cleanupTempDir() {
+        runCatching {
+            tempDir.listFiles()?.forEach { it.delete() }
+        }
+    }
+
+    private class SessionDeadlineExceededException(message: String) : Exception(message)
+
+    companion object {
+        private const val MAX_TRANSIENT_BACKOFF_MS = 60_000L
+        private const val MAX_ACTION_PARSE_RETRIES = 3
+    }
+}

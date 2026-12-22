@@ -8,16 +8,21 @@ A minimal Android 14+ (API 34+, no root) Kotlin app that renders a compact alway
 
 1. **Floating Overlay Service (`SYSTEM_ALERT_WINDOW`)**
    - Compact vertical pill (`FloatingOverlayService`) running as an Android 14+ `specialUse` foreground service.
-   - Drag handle (`≡`) with screen-bound clamping, accessibility status indicator dot, dynamic macro buttons loaded from `macros.json`, instant red **STOP** button, **CAL** shortcut, and **Minimize** (`—`) toggle that collapses into a draggable `K` bubble.
-2. **Accessibility Gesture Runner (`MacroAccessibilityService`)**
-   - Runs ordered tap sequences via `AccessibilityService.dispatchGesture()` with per-step `delay_ms` (and optional `tap_duration_ms`).
-   - Instant cancellation: pressing **STOP** on the overlay immediately cancels any in-progress gesture or delay.
-   - Configured with `android:canRetrieveWindowContent="false"` (gesture dispatch only; does not read screen content).
+   - Drag handle (`≡`) with screen-bound clamping, accessibility status indicator dot, dynamic macro buttons loaded from `macros.json`, **EXPLORE** trigger, instant red **STOP** button (kills macros and Explore sessions immediately), **CAL** shortcut, and **Minimize** (`—`) toggle that collapses into a draggable `K` bubble.
+2. **Accessibility Gesture & Screenshot Runner (`MacroAccessibilityService`)**
+   - Runs ordered tap sequences via `AccessibilityService.dispatchGesture()` with per-step `delay_ms` (and optional `tap_duration_ms`), plus `long_press` and `GLOBAL_ACTION_BACK` for Explore Mode.
+   - Captures native-resolution PNG screenshots via `AccessibilityService.takeScreenshot()` (Android 11+, no `MediaProjection`) when Explore Mode is active.
+   - Instant cancellation: pressing **STOP** on the overlay immediately cancels any in-progress macro or Explore session.
+   - Configured with `android:canRetrieveWindowContent="false"` (never reads window accessibility trees).
 3. **Calibration Mode Overlay (`CalibrationOverlayController` + `CalibrationCaptureView`)**
    - Fullscreen edge-to-edge coordinate capture layer (`event.rawX`, `event.rawY` aligned 1:1 with `dispatchGesture`).
    - Cycle through named targets (`edit_btn`, `tools_btn`, `auto_chop_btn`, `slices_4`, `color_blue`, `loop_toggle`), add new named targets (`+`), and toggle **Navigate App (Passthrough)** vs **Arm Tap Capture** so you can open nested app submenus between captures.
    - Every captured tap is saved atomically to `macros.json`.
-4. **Pre-populated `4-Slice Blue Loop` Macro**
+4. **Explore Mode (Google Drive Agent Bridge)**
+   - Lets an external agent (such as Mark) autonomously explore another app (e.g., Koala Sampler) overnight via a shared Google Drive folder (`Agent Bridge/explore/<YYYY-MM-DD-HHMM>/`).
+   - **Zero on-device vision APIs or API keys** — the phone only captures screenshots, uploads them, polls for JSON action instructions, and executes gestures.
+   - Runs as a dedicated foreground service (`ExploreForegroundService`) with a WakeLock + `FLAG_KEEP_SCREEN_ON` overlay banner (`"Exploring - step N - tap STOP to end"`), retry/backoff on transient Drive/network errors, hard safety caps, and an auditable local + Drive `explore-log.json`.
+5. **Pre-populated `4-Slice Blue Loop` Macro**
    - Seeded from `app/src/main/assets/macros.json` into app internal storage (`filesDir/macros.json`) on first launch.
    - Editable directly in the app's built-in `macros.json` editor or via Calibration Mode.
 
@@ -39,6 +44,17 @@ koala-macro-bar/
 │       │   │   │   ├── MacroJsonCodec.kt
 │       │   │   │   ├── MacroModels.kt
 │       │   │   │   └── MacroRepository.kt
+│       │   │   ├── explore/
+│       │   │   │   ├── DriveAuthManager.kt
+│       │   │   │   ├── DriveBridgeClient.kt
+│       │   │   │   ├── ExploreBannerController.kt
+│       │   │   │   ├── ExploreForegroundService.kt
+│       │   │   │   ├── ExploreJsonCodec.kt
+│       │   │   │   ├── ExploreLogStore.kt
+│       │   │   │   ├── ExploreModels.kt
+│       │   │   │   ├── ExplorePreferences.kt
+│       │   │   │   ├── ExploreSessionManager.kt
+│       │   │   │   └── ExploreSessionRunner.kt
 │       │   │   ├── overlay/
 │       │   │   │   ├── CalibrationCaptureView.kt
 │       │   │   │   ├── CalibrationOverlayController.kt
@@ -52,7 +68,11 @@ koala-macro-bar/
 │       │       ├── mipmap-anydpi-v26/
 │       │       ├── values/
 │       │       └── xml/accessibility_service_config.xml
-│       └── test/java/com/koalamacrobar/data/MacroJsonCodecTest.kt
+│       └── test/java/com/koalamacrobar/
+│           ├── data/MacroJsonCodecTest.kt
+│           └── explore/
+│               ├── ExploreJsonCodecTest.kt
+│               └── ExploreSessionRunnerTest.kt
 ├── build.gradle.kts
 ├── settings.gradle.kts
 └── gradle.properties
@@ -86,7 +106,7 @@ app/build/outputs/apk/debug/app-debug.apk
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-*(Optional)* Build a release APK (unsigned unless you configure a signing config in `app/build.gradle.kts`):
+*(Optional)* Build a release APK (unsigned unless you configure a signing config in `app/build/gradle.kts`):
 ```bash
 ./gradlew assembleRelease
 ```
@@ -113,12 +133,113 @@ Because sideloaded APKs installed directly from a file manager or browser are re
 4. Once connected, the small status dot next to the drag handle (`≡`) on the floating pill turns **green**.
 
 ### 3. Exempt from Battery Optimization
-Android 14+ aggressively freezes background services unless exempted, which can kill the floating overlay or Accessibility Service during a session:
+Android 14+ aggressively freezes background services unless exempted, which can kill the floating overlay, Explore Mode, or Accessibility Service during an overnight session:
 - Tap **3. Battery Optimization Exemption -> Exempt** in the app and choose **Allow**, OR go to:
   **Settings -> Apps -> Koala Macro Bar -> App battery usage -> Unrestricted**.
 
 ### 4. Allow Notifications (Recommended)
-- Tap **4. Notifications -> Allow** so Android displays the low-priority foreground service notification (which also provides a quick **Close Bar** action).
+- Tap **4. Notifications -> Allow** so Android displays the low-priority foreground service notifications (which also provide quick **Close Bar** and **STOP Explore** actions).
+
+---
+
+## Explore Mode (Autonomous Exploration via Google Drive)
+
+> **WARNING — TEST PROJECTS ONLY**
+>
+> **Run Explore Mode ONLY in a throwaway / test project of the target app (such as a blank test song in Koala Sampler) — NEVER on real projects or irreplaceable work.**
+> An external agent is sending live taps, long presses, and back gestures to the screen. Keep the phone plugged into power and test with disposable data.
+
+### Architecture
+The app contains **no vision models, no LLM calls, and no API keys**. It acts purely as a hands-and-eyes bridge:
+1. Captures a native-resolution PNG screenshot via `AccessibilityService.takeScreenshot()` (no `MediaProjection` prompt).
+2. Uploads the screenshot and metadata JSON to your Google Drive `"Agent Bridge"` folder.
+3. Polls Drive every 10 seconds for the external agent's next instruction (`step-NNN-action.json`).
+4. Dispatches the requested gesture (`tap`, `long_press`, or `back`), waits `delay_after_ms`, and repeats.
+
+### One-Time Google Drive Setup
+1. **Google Cloud OAuth Client (for personal sideloaded builds):**
+   - In Google Cloud Console, enable the **Google Drive API**.
+   - Under **OAuth consent screen**, configure as External (Testing mode) and add your Google account as a Test User.
+   - Under **Credentials**, create an **Android OAuth 2.0 Client ID** with package name `com.koalamacrobar` and your keystore's SHA-1 fingerprint (for debug builds: `keytool -list -v -keystore ~/.android/debug.keystore -alias androiddebugkey -storepass android`).
+2. **Sign in & pick/create `"Agent Bridge"` in the app:**
+   - Open **Koala Macro Bar** -> **Explore Mode (Google Drive Bridge)** card.
+   - Scope note: the app always requests the narrow `https://www.googleapis.com/auth/drive.file` scope for creating/uploading files and **never** requests full Drive write/delete access (`drive`). By default, **Include `drive.readonly` alongside `drive.file`** is enabled so the app can list your existing `"Agent Bridge"` folder and read `step-NNN-action.json` files uploaded by an external agent (such as Mark). Uncheck it if your external agent uses the same OAuth client and you want strict `drive.file`-only access.
+   - Tap **Sign In** and authorize your Google account.
+   - Tap **Pick / Create Folder** to select your existing `"Agent Bridge"` folder (or create one in My Drive), or tap **Paste ID** to paste a Drive folder ID or folder URL. The folder ID is persisted automatically.
+
+### How to Start & Stop an Explore Session
+1. Open the target app (e.g., **Koala Sampler**) and load a **test project**.
+2. Start Explore Mode from either:
+   - The **EXPLORE** button on the floating macro bar, OR
+   - The **Start Explore Mode** button on the main dashboard (confirm the test-project safety prompt and switch to the target app).
+3. While active, a persistent top overlay banner displays:
+   `Exploring - step N - tap STOP to end`
+4. **Instant Kill Switch:** Tap **STOP** on the persistent banner, **STOP** on the floating macro bar, **STOP Explore** in the ongoing notification, or **Stop Explore Mode** in the dashboard to end the session immediately.
+
+### Drive File Protocol
+
+Each session creates a unique subfolder inside your `"Agent Bridge"` folder so runs never overwrite each other:
+
+```text
+Agent Bridge/
+└── explore/
+    └── <YYYY-MM-DD-HHMM>/          (appends -02, -03, ... if started within the same minute)
+        ├── step-001.png             Native-resolution PNG screenshot (uploaded first)
+        ├── step-001.json            Step metadata (uploaded after PNG is ready)
+        ├── step-001-action.json     Written by the external agent (polled every 10s)
+        ├── step-002.png
+        ├── step-002.json
+        ├── step-002-action.json
+        ├── ...
+        └── explore-log.json         Uploaded at session end (also written locally after every step)
+```
+
+#### App -> Agent: `step-NNN.json`
+Uploaded immediately after `step-NNN.png`:
+```json
+{
+  "step": 1,
+  "screen_w": 1080,
+  "screen_h": 2400,
+  "last_action": "start",
+  "timestamp": "2026-12-22T05:30:00Z"
+}
+```
+- `step`: 1-based step counter (`NNN` is 3-digit zero-padded in filenames, e.g., `step-001.png`, `step-001.json`).
+- `screen_w`, `screen_h`: native pixel dimensions of the captured screenshot.
+- `last_action`: `"start"` on step 1, then `"tap <element>"`, `"long_press <element>"`, or `"back"` on subsequent steps.
+- `timestamp`: ISO-8601 UTC timestamp.
+
+#### Agent -> App: `step-NNN-action.json`
+Polled every **10 seconds**:
+```json
+{
+  "action": "tap",
+  "x": 0.50,
+  "y": 0.82,
+  "element": "edit_btn",
+  "reason": "Open sample editor to map toolbar layout",
+  "delay_after_ms": 800
+}
+```
+- `action`: one of `"tap"`, `"long_press"`, `"back"`, `"done"`, or `"stop"`.
+  - `"tap"` / `"long_press"`: requires normalized coordinates `x` and `y` in `[0.0, 1.0]`, mapped onto `(screen_w, screen_h)` and dispatched via `AccessibilityService.dispatchGesture()`.
+  - `"back"`: executes `GLOBAL_ACTION_BACK`.
+  - `"done"`: ends the session normally and uploads `explore-log.json`.
+  - `"stop"`: ends the session immediately and uploads `explore-log.json`.
+- `element` *(optional)*: semantic label logged and echoed into the next step's `last_action`.
+- `reason` *(optional)*: free text from the agent, recorded in `explore-log.json`.
+- `delay_after_ms` *(optional, default `800`, clamped to `0..30000`)*: wait duration after executing the action before capturing `step-(NNN+1)`.
+
+#### Audit Log: `explore-log.json`
+Written atomically after every step to `/data/data/com.koalamacrobar/files/explore-log.json` and uploaded to `explore/<YYYY-MM-DD-HHMM>/explore-log.json` when the session ends — so every step (`step`, `action`, `element`, `reason`, `x`, `y`, `screen_w`, `screen_h`, `timestamp`, `status`) and the end reason remain auditable even if Drive fails midway.
+
+### Safety Caps & Reliability
+- **Maximum steps:** `200` steps per session.
+- **Maximum duration:** `4 hours` per session (checked between steps, during uploads, and on every poll).
+- **Poll timeout:** `30 minutes` per step — if no `step-NNN-action.json` appears within 30 minutes, the session ends and logs the timeout reason.
+- **Keep-awake & foreground service:** Runs inside `ExploreForegroundService` (`specialUse`) with a `PARTIAL_WAKE_LOCK` (bounded by the 4-hour cap) and `FLAG_KEEP_SCREEN_ON` on the persistent Explore banner.
+- **Transient error resilience:** Network drops, HTTP 429/5xx Drive errors, and hourly OAuth token expirations (HTTP 401) are retried automatically with exponential backoff and token refresh so temporary blips do not abort overnight sessions.
 
 ---
 
