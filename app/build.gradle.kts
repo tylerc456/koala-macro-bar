@@ -17,7 +17,42 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        getByName("debug") {
+            val keystorePath = providers.environmentVariable("DEBUG_KEYSTORE_PATH").orNull
+                ?: providers.gradleProperty("DEBUG_KEYSTORE_PATH").orNull
+            val storePass = providers.environmentVariable("DEBUG_STORE_PASSWORD").orNull
+                ?: providers.gradleProperty("DEBUG_STORE_PASSWORD").orNull
+            val alias = providers.environmentVariable("DEBUG_KEY_ALIAS").orNull
+                ?: providers.gradleProperty("DEBUG_KEY_ALIAS").orNull
+            val keyPass = providers.environmentVariable("DEBUG_KEY_PASSWORD").orNull
+                ?: providers.gradleProperty("DEBUG_KEY_PASSWORD").orNull
+
+            val signingValues = listOf(keystorePath, storePass, alias, keyPass)
+            val providedCount = signingValues.count { !it.isNullOrBlank() }
+
+            if (providedCount == 4) {
+                val ksFile = file(keystorePath!!)
+                require(ksFile.exists()) {
+                    "DEBUG_KEYSTORE_PATH does not exist: ${ksFile.absolutePath}"
+                }
+                storeFile = ksFile
+                storePassword = storePass
+                keyAlias = alias
+                keyPassword = keyPass
+            } else if (providedCount > 0) {
+                throw GradleException(
+                    "Incomplete persistent debug signing configuration: set all four of " +
+                        "DEBUG_KEYSTORE_PATH, DEBUG_STORE_PASSWORD, DEBUG_KEY_ALIAS, and DEBUG_KEY_PASSWORD."
+                )
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
