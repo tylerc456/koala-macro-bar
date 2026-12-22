@@ -1,0 +1,82 @@
+package com.koalamacrobar.service
+
+import com.koalamacrobar.data.MacroConfig
+import com.koalamacrobar.data.MacroDefinition
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.lang.ref.WeakReference
+
+sealed interface MacroRunState {
+    data object Idle : MacroRunState
+
+    data class Running(
+        val macroId: String,
+        val macroName: String,
+        val currentStep: Int,
+        val totalSteps: Int,
+        val currentTarget: String
+    ) : MacroRunState
+
+    data class Completed(val macroName: String) : MacroRunState
+    data class Stopped(val macroName: String) : MacroRunState
+    data class Error(val message: String) : MacroRunState
+}
+
+object MacroExecutionBridge {
+
+    @Volatile
+    private var serviceRef: WeakReference<MacroAccessibilityService>? = null
+
+    private val _serviceConnected = MutableStateFlow(false)
+    val serviceConnected: StateFlow<Boolean> = _serviceConnected.asStateFlow()
+
+    private val _runState = MutableStateFlow<MacroRunState>(MacroRunState.Idle)
+    val runState: StateFlow<MacroRunState> = _runState.asStateFlow()
+
+    internal fun attach(service: MacroAccessibilityService) {
+        serviceRef = WeakReference(service)
+        _serviceConnected.value = true
+    }
+
+    internal fun detach(service: MacroAccessibilityService) {
+        if (serviceRef?.get() === service) {
+            serviceRef = null
+            _serviceConnected.value = false
+            _runState.value = MacroRunState.Idle
+        }
+    }
+
+    internal fun updateState(state: MacroRunState) {
+        _runState.value = state
+    }
+
+    fun isConnected(): Boolean = serviceRef?.get() != null
+
+    fun runMacro(macro: MacroDefinition, config: MacroConfig): Result<Unit> {
+        val service = serviceRef?.get()
+            ?: return Result.failure(
+                IllegalStateException("Enable Koala Macro Bar in Accessibility Settings first.")
+            )
+
+        val stepsResult = config.resolveSteps(macro)
+        val resolvedSteps = stepsResult.getOrElse { error ->
+            _runState.value = MacroRunState.Error(error.message ?: "Invalid macro steps")
+            return Result.failure(error)
+        }
+
+        if (resolvedSteps.isEmpty()) {
+            val error = IllegalStateException("Macro '${macro.name}' has no steps.")
+            _runState.value = MacroRunState.Error(error.message ?: "Macro has no steps")
+            return Result.failure(error)
+        }
+
+        service.executeMacro(macro.id, macro.name, resolvedSteps)
+        return Result.success(Unit)
+    }
+
+    fun stopMacro() {
+        serviceRef?.get()?.stopCurrentMacro()
+            ?: run { _runState.value = MacroRunState.Idle }
+    }
+}

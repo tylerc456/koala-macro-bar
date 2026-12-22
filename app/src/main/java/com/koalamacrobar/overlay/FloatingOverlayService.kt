@@ -1,0 +1,496 @@
+package com.koalamacrobar.overlay
+
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.PixelFormat
+import android.os.IBinder
+import android.provider.Settings
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.LayoutInflater
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import com.koalamacrobar.MainActivity
+import com.koalamacrobar.R
+import com.koalamacrobar.data.MacroConfig
+import com.koalamacrobar.data.MacroDefinition
+import com.koalamacrobar.data.MacroRepository
+import com.koalamacrobar.service.MacroExecutionBridge
+import com.koalamacrobar.service.MacroRunState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+class FloatingOverlayService : Service() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private lateinit var windowManager: WindowManager
+    private lateinit var repository: MacroRepository
+
+    private var rootView: View? = null
+    private var pillContainer: View? = null
+    private var minimizedBubble: View? = null
+    private var macroButtonsContainer: LinearLayout? = null
+    private var statusBadge: TextView? = null
+    private var stopButton: Button? = null
+    private var accessibilityDot: View? = null
+    private var layoutParams: WindowManager.LayoutParams? = null
+
+    private var isMinimized: Boolean = false
+    private var calibrationController: CalibrationOverlayController? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        repository = MacroRepository.getInstance(this)
+        ensureNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val action = intent?.action ?: ACTION_START
+
+        if (action == ACTION_STOP) {
+            stopEverythingAndSelf()
+            return START_NOT_STICKY
+        }
+
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(
+                this,
+                "Grant 'Display over other apps' permission first.",
+                Toast.LENGTH_LONG
+            ).show()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        startAsForeground()
+        _isRunning.value = true
+
+        if (rootView == null) {
+            attachFloatingPill()
+            observeFlows()
+        }
+
+        when (action) {
+            ACTION_START_CALIBRATION -> openCalibrationMode()
+            ACTION_RELOAD_MACROS -> {
+                repository.reload()
+                renderMacroButtons(repository.currentConfig, MacroExecutionBridge.runState.value)
+            }
+        }
+
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        calibrationController?.dismiss()
+        calibrationController = null
+        removeOverlayView()
+        _isRunning.value = false
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun startAsForeground() {
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, FloatingOverlayService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_koala_pill)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText(getString(R.string.overlay_notification_text))
+            .setOngoing(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(openAppIntent)
+            .addAction(0, getString(R.string.action_close_bar), stopIntent)
+            .build()
+
+        ServiceCompat.startForeground(
+            this,
+            NOTIFICATION_ID,
+            notification,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        )
+    }
+
+    @SuppressLint("InflateParams", "ClickableViewAccessibility")
+    private fun attachFloatingPill() {
+        val inflater = LayoutInflater.from(this)
+        val view = inflater.inflate(R.layout.overlay_macro_pill, null)
+
+        pillContainer = view.findViewById(R.id.pillExpandedContainer)
+        minimizedBubble = view.findViewById(R.id.pillMinimizedBubble)
+        macroButtonsContainer = view.findViewById(R.id.macroButtonsContainer)
+        statusBadge = view.findViewById(R.id.tvPillStatus)
+        stopButton = view.findViewById(R.id.btnPillStop)
+        accessibilityDot = view.findViewById(R.id.viewA11yDot)
+
+        val density = resources.displayMetrics.density
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = (12f * density).roundToInt()
+            y = (180f * density).roundToInt()
+        }
+
+        val dragHandle = view.findViewById<View>(R.id.pillDragHandle)
+        attachDragListener(dragHandle, view, params, onClick = null)
+
+        minimizedBubble?.let { bubble ->
+            attachDragListener(bubble, view, params) {
+                setMinimized(false)
+            }
+        }
+
+        view.findViewById<View>(R.id.btnPillMinimize).setOnClickListener {
+            setMinimized(true)
+        }
+
+        view.findViewById<View>(R.id.btnPillCalibrate).setOnClickListener {
+            openCalibrationMode()
+        }
+
+        stopButton?.setOnClickListener {
+            MacroExecutionBridge.stopMacro()
+        }
+
+        windowManager.addView(view, params)
+        rootView = view
+        layoutParams = params
+
+        renderMacroButtons(repository.currentConfig, MacroExecutionBridge.runState.value)
+        renderRunState(MacroExecutionBridge.runState.value)
+        renderAccessibilityDot(MacroExecutionBridge.serviceConnected.value)
+    }
+
+    private fun observeFlows() {
+        serviceScope.launch {
+            repository.configFlow.collectLatest { config ->
+                renderMacroButtons(config, MacroExecutionBridge.runState.value)
+            }
+        }
+
+        serviceScope.launch {
+            MacroExecutionBridge.runState.collectLatest { state ->
+                renderRunState(state)
+                renderMacroButtons(repository.currentConfig, state)
+            }
+        }
+
+        serviceScope.launch {
+            MacroExecutionBridge.serviceConnected.collectLatest { connected ->
+                renderAccessibilityDot(connected)
+            }
+        }
+    }
+
+    private fun renderMacroButtons(config: MacroConfig, runState: MacroRunState) {
+        val container = macroButtonsContainer ?: return
+        container.removeAllViews()
+
+        val activeMacroId = (runState as? MacroRunState.Running)?.macroId
+        val density = resources.displayMetrics.density
+
+        if (config.macros.isEmpty()) {
+            val emptyLabel = TextView(this).apply {
+                text = getString(R.string.pill_no_macros)
+                setTextColor(0xFF94A3B8.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                gravity = Gravity.CENTER
+                setPadding(0, (6 * density).roundToInt(), 0, (6 * density).roundToInt())
+            }
+            container.addView(emptyLabel)
+            return
+        }
+
+        for (macro in config.macros) {
+            val isRunningThis = macro.id == activeMacroId
+            val button = Button(this).apply {
+                text = macro.shortLabel
+                contentDescription = macro.name
+                isAllCaps = false
+                maxLines = 2
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                setTextColor(0xFFF8FAFC.toInt())
+                minHeight = 0
+                minimumHeight = 0
+                minWidth = 0
+                minimumWidth = 0
+                setPadding(
+                    (6 * density).roundToInt(),
+                    (8 * density).roundToInt(),
+                    (6 * density).roundToInt(),
+                    (8 * density).roundToInt()
+                )
+                setBackgroundResource(
+                    if (isRunningThis) R.drawable.bg_macro_btn_running else R.drawable.bg_macro_btn
+                )
+                setOnClickListener {
+                    triggerMacro(macro)
+                }
+            }
+
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (5 * density).roundToInt()
+            }
+            container.addView(button, lp)
+        }
+    }
+
+    private fun triggerMacro(macro: MacroDefinition) {
+        val result = MacroExecutionBridge.runMacro(macro, repository.currentConfig)
+        result.onFailure { error ->
+            Toast.makeText(
+                this,
+                error.message ?: "Unable to run macro",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    private fun renderRunState(state: MacroRunState) {
+        val badge = statusBadge ?: return
+        val stop = stopButton ?: return
+
+        when (state) {
+            is MacroRunState.Idle -> {
+                badge.visibility = View.GONE
+                stop.setBackgroundResource(R.drawable.bg_stop_btn_idle)
+                stop.alpha = 0.78f
+            }
+            is MacroRunState.Running -> {
+                badge.visibility = View.VISIBLE
+                badge.text = "${state.currentStep}/${state.totalSteps}"
+                badge.setTextColor(0xFF38BDF8.toInt())
+                stop.setBackgroundResource(R.drawable.bg_stop_btn_active)
+                stop.alpha = 1.0f
+            }
+            is MacroRunState.Completed -> {
+                badge.visibility = View.VISIBLE
+                badge.text = "OK"
+                badge.setTextColor(0xFF34D399.toInt())
+                stop.setBackgroundResource(R.drawable.bg_stop_btn_idle)
+                stop.alpha = 0.78f
+            }
+            is MacroRunState.Stopped -> {
+                badge.visibility = View.VISIBLE
+                badge.text = "STOP"
+                badge.setTextColor(0xFFF87171.toInt())
+                stop.setBackgroundResource(R.drawable.bg_stop_btn_idle)
+                stop.alpha = 0.78f
+            }
+            is MacroRunState.Error -> {
+                badge.visibility = View.VISIBLE
+                badge.text = "ERR"
+                badge.setTextColor(0xFFFBBF24.toInt())
+                stop.setBackgroundResource(R.drawable.bg_stop_btn_idle)
+                stop.alpha = 0.78f
+                Toast.makeText(this, state.message, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun renderAccessibilityDot(connected: Boolean) {
+        accessibilityDot?.setBackgroundResource(
+            if (connected) R.drawable.bg_status_dot_ok else R.drawable.bg_status_dot_off
+        )
+    }
+
+    private fun setMinimized(minimized: Boolean) {
+        isMinimized = minimized
+        pillContainer?.visibility = if (minimized) View.GONE else View.VISIBLE
+        minimizedBubble?.visibility = if (minimized) View.VISIBLE else View.GONE
+        val view = rootView
+        val params = layoutParams
+        if (view != null && params != null) {
+            runCatching { windowManager.updateViewLayout(view, params) }
+        }
+    }
+
+    private fun openCalibrationMode() {
+        if (calibrationController?.isShowing == true) return
+        MacroExecutionBridge.stopMacro()
+        rootView?.visibility = View.GONE
+
+        val controller = CalibrationOverlayController(
+            context = this,
+            windowManager = windowManager,
+            repository = repository
+        ) {
+            calibrationController = null
+            rootView?.visibility = View.VISIBLE
+            renderMacroButtons(repository.currentConfig, MacroExecutionBridge.runState.value)
+        }
+        calibrationController = controller
+        controller.show()
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachDragListener(
+        target: View,
+        overlayRoot: View,
+        params: WindowManager.LayoutParams,
+        onClick: (() -> Unit)?
+    ) {
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        var initialX = 0
+        var initialY = 0
+        var downRawX = 0f
+        var downRawY = 0f
+        var dragging = false
+
+        target.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    initialX = params.x
+                    initialY = params.y
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    dragging = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - downRawX).roundToInt()
+                    val dy = (event.rawY - downRawY).roundToInt()
+                    if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                        dragging = true
+                    }
+                    if (dragging) {
+                        val bounds = windowManager.currentWindowMetrics.bounds
+                        val maxX = (bounds.width() - overlayRoot.width).coerceAtLeast(0)
+                        val maxY = (bounds.height() - overlayRoot.height).coerceAtLeast(0)
+                        params.x = (initialX + dx).coerceIn(0, maxX)
+                        params.y = (initialY + dy).coerceIn(0, maxY)
+                        runCatching { windowManager.updateViewLayout(overlayRoot, params) }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!dragging) {
+                        onClick?.invoke()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun removeOverlayView() {
+        rootView?.let { view ->
+            runCatching { windowManager.removeView(view) }
+        }
+        rootView = null
+        layoutParams = null
+    }
+
+    private fun stopEverythingAndSelf() {
+        MacroExecutionBridge.stopMacro()
+        calibrationController?.dismiss()
+        calibrationController = null
+        removeOverlayView()
+        _isRunning.value = false
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun ensureNotificationChannel() {
+        val manager = getSystemService(NotificationManager::class.java)
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.notification_channel_name),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = getString(R.string.notification_channel_desc)
+            setShowBadge(false)
+        }
+        manager.createNotificationChannel(channel)
+    }
+
+    companion object {
+        const val ACTION_START = "com.koalamacrobar.action.START"
+        const val ACTION_STOP = "com.koalamacrobar.action.STOP"
+        const val ACTION_START_CALIBRATION = "com.koalamacrobar.action.START_CALIBRATION"
+        const val ACTION_RELOAD_MACROS = "com.koalamacrobar.action.RELOAD_MACROS"
+
+        private const val CHANNEL_ID = "koala_macro_bar_overlay"
+        private const val NOTIFICATION_ID = 1042
+
+        private val _isRunning = MutableStateFlow(false)
+        val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        fun start(context: Context) {
+            val intent = Intent(context, FloatingOverlayService::class.java)
+                .setAction(ACTION_START)
+            context.startForegroundService(intent)
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, FloatingOverlayService::class.java)
+                .setAction(ACTION_STOP)
+            context.startService(intent)
+        }
+
+        fun startCalibration(context: Context) {
+            val intent = Intent(context, FloatingOverlayService::class.java)
+                .setAction(ACTION_START_CALIBRATION)
+            context.startForegroundService(intent)
+        }
+
+        fun reloadMacros(context: Context) {
+            if (_isRunning.value) {
+                val intent = Intent(context, FloatingOverlayService::class.java)
+                    .setAction(ACTION_RELOAD_MACROS)
+                context.startService(intent)
+            }
+        }
+    }
+}
