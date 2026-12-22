@@ -1,24 +1,31 @@
 {
   "targets": {
-    "edit_btn": { "x": 180, "y": 2100 },
-    "tools_btn": { "x": 900, "y": 2100 },
-    "auto_chop_btn": { "x": 540, "y": 1460 },
-    "slices_4": { "x": 360, "y": 1220 },
-    "color_blue": { "x": 720, "y": 1640 },
-    "loop_toggle": { "x": 540, "y": 1920 }
+    "edit_btn": { "x": 918, "y": 994 },
+    "waveform_menu_btn": { "x": 920, "y": 281 },
+    "auto_chop_menu_item": { "x": 846, "y": 870 },
+    "autochop_equal_tab": { "x": 531, "y": 817 },
+    "chops_slider_4": { "x": 238, "y": 931 },
+    "autochop_chop_btn": { "x": 683, "y": 1622 },
+    "color_menu_item": { "x": 846, "y": 466 },
+    "color_blue": { "x": 540, "y": 980 },
+    "loop_toggle": { "x": 702, "y": 854 }
   },
   "macros": [
     {
-      "id": "4_slice_blue_loop",
-      "name": "4-Slice Blue Loop",
+      "id": "4_slice_blue",
+      "name": "4-Slice Blue",
       "short_label": "4S Blue",
       "steps": [
-        { "target": "edit_btn", "delay_ms": 350 },
-        { "target": "tools_btn", "delay_ms": 300 },
-        { "target": "auto_chop_btn", "delay_ms": 350 },
-        { "target": "slices_4", "delay_ms": 300 },
-        { "target": "color_blue", "delay_ms": 250 },
-        { "target": "loop_toggle", "delay_ms": 150 }
+        { "target": "edit_btn", "delay_ms": 500 },
+        { "target": "waveform_menu_btn", "delay_ms": 500 },
+        { "target": "auto_chop_menu_item", "delay_ms": 700 },
+        { "target": "autochop_equal_tab", "delay_ms": 400 },
+        { "target": "chops_slider_4", "delay_ms": 400 },
+        { "target": "autochop_chop_btn", "delay_ms": 900 },
+        { "target": "edit_btn", "delay_ms": 500 },
+        { "target": "waveform_menu_btn", "delay_ms": 500 },
+        { "target": "color_menu_item", "delay_ms": 600 },
+        { "target": "color_blue", "delay_ms": 400 }
       ]
     }
   ]
