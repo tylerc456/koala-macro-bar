@@ -45,8 +45,97 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Decode persistent debug keystore
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+          DEBUG_KEY_ALIAS: ${{ secrets.DEBUG_KEY_ALIAS }}
+          DEBUG_STORE_PASSWORD: ${{ secrets.DEBUG_STORE_PASSWORD }}
+          DEBUG_KEY_PASSWORD: ${{ secrets.DEBUG_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          set_count=0
+          missing=()
+          for var in DEBUG_KEYSTORE_BASE64 DEBUG_KEY_ALIAS DEBUG_STORE_PASSWORD DEBUG_KEY_PASSWORD; do
+            if [ -n "${!var:-}" ]; then
+              set_count=$((set_count + 1))
+            else
+              missing+=("$var")
+            fi
+          done
+
+          if [ "$set_count" -eq 4 ]; then
+            KEYSTORE_PATH="${RUNNER_TEMP}/koala-debug.keystore"
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_PATH"
+            chmod 600 "$KEYSTORE_PATH"
+            keytool -list -keystore "$KEYSTORE_PATH" -storepass "$DEBUG_STORE_PASSWORD" -alias "$DEBUG_KEY_ALIAS" > /dev/null
+            echo "DEBUG_KEYSTORE_PATH=${KEYSTORE_PATH}" >> "$GITHUB_ENV"
+            echo "USING_PERSISTENT_KEYSTORE=true" >> "$GITHUB_ENV"
+            echo "Decoded and verified persistent debug keystore for alias '${DEBUG_KEY_ALIAS}'."
+          elif [ "$set_count" -gt 0 ]; then
+            echo "::error::Incomplete debug signing secrets. Missing: ${missing[*]}"
+            exit 1
+          else
+            echo "USING_PERSISTENT_KEYSTORE=false" >> "$GITHUB_ENV"
+            echo "::warning::Persistent debug keystore secrets (DEBUG_KEYSTORE_BASE64, DEBUG_KEY_ALIAS, DEBUG_STORE_PASSWORD, DEBUG_KEY_PASSWORD) are not configured; falling back to an ephemeral runner debug keystore."
+          fi
+
       - name: Build Debug APK
+        env:
+          DEBUG_KEY_ALIAS: ${{ secrets.DEBUG_KEY_ALIAS }}
+          DEBUG_STORE_PASSWORD: ${{ secrets.DEBUG_STORE_PASSWORD }}
+          DEBUG_KEY_PASSWORD: ${{ secrets.DEBUG_KEY_PASSWORD }}
         run: ./gradlew assembleDebug
+
+      - name: Print Signing Certificate SHA-1 Fingerprint
+        run: |
+          set -euo pipefail
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
+          if [ ! -x "$APKSIGNER" ]; then
+            APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n 1)"
+          fi
+          if [ ! -x "$APKSIGNER" ]; then
+            echo "apksigner not found under ${ANDROID_HOME}/build-tools" >&2
+            exit 1
+          fi
+
+          CERT_OUTPUT="$("$APKSIGNER" verify --print-certs "$APK_PATH")"
+          echo "$CERT_OUTPUT"
+
+          RAW_SHA1="$(printf '%s\n' "$CERT_OUTPUT" | sed -n 's/.*Signer #1 certificate SHA-1 digest: \([0-9a-fA-F]\{40\}\).*/\1/p' | head -n 1)"
+          RAW_SHA256="$(printf '%s\n' "$CERT_OUTPUT" | sed -n 's/.*Signer #1 certificate SHA-256 digest: \([0-9a-fA-F]\{64\}\).*/\1/p' | head -n 1)"
+          if [ -z "$RAW_SHA1" ]; then
+            echo "Failed to extract SHA-1 digest from apksigner output" >&2
+            exit 1
+          fi
+
+          COLON_SHA1="$(printf '%s' "$RAW_SHA1" | tr '[:lower:]' '[:upper:]' | sed 's/../&:/g; s/:$//')"
+          COLON_SHA256="$(printf '%s' "$RAW_SHA256" | tr '[:lower:]' '[:upper:]' | sed 's/../&:/g; s/:$//')"
+
+          echo ""
+          echo "================================================================"
+          echo "APK Signing Certificate SHA-1 (Google Cloud Console):"
+          echo "  ${COLON_SHA1}"
+          echo "APK Signing Certificate SHA-256:"
+          echo "  ${COLON_SHA256}"
+          echo "Persistent keystore used: ${USING_PERSISTENT_KEYSTORE:-false}"
+          echo "================================================================"
+
+          {
+            echo "### Debug APK Signing Certificate"
+            echo ""
+            echo "- **Persistent keystore configured:** \`${USING_PERSISTENT_KEYSTORE:-false}\`"
+            echo "- **SHA-1 (Google Cloud Console):** \`${COLON_SHA1}\`"
+            echo "- **SHA-256:** \`${COLON_SHA256}\`"
+            if [ "${USING_PERSISTENT_KEYSTORE:-false}" != "true" ]; then
+              echo ""
+              echo "> **Note:** Signed with an ephemeral runner debug keystore because the \`DEBUG_KEYSTORE_*\` repository secrets are not set yet. Configure all 4 secrets before registering this SHA-1 in Google Cloud Console."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up decoded debug keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/koala-debug.keystore"
 
       - name: Upload app-debug.apk artifact
         uses: actions/upload-artifact@v4

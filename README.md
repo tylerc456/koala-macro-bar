@@ -160,7 +160,13 @@ The app contains **no vision models, no LLM calls, and no API keys**. It acts pu
 1. **Google Cloud OAuth Client (for personal sideloaded builds):**
    - In Google Cloud Console, enable the **Google Drive API**.
    - Under **OAuth consent screen**, configure as External (Testing mode) and add your Google account as a Test User.
-   - Under **Credentials**, create an **Android OAuth 2.0 Client ID** with package name `com.koalamacrobar` and your keystore's SHA-1 fingerprint (for debug builds: `keytool -list -v -keystore ~/.android/debug.keystore -alias androiddebugkey -storepass android`).
+   - Under **Credentials**, create an **Android OAuth 2.0 Client ID** with package name `com.koalamacrobar` and your signing certificate's SHA-1 fingerprint.
+   - **CI Persistent Debug Signing:** To ensure GitHub Actions debug APKs can install over previous builds and match a single permanent Google Cloud Console SHA-1 fingerprint, configure these 4 repository secrets under **Settings -> Secrets and variables -> Actions**:
+     - `DEBUG_KEYSTORE_BASE64` — base64-encoded PKCS12/JKS keystore (`base64 -w 0 koala-debug.keystore`)
+     - `DEBUG_KEY_ALIAS` — key alias inside the keystore
+     - `DEBUG_STORE_PASSWORD` — keystore password
+     - `DEBUG_KEY_PASSWORD` — key password
+     The **Build Debug APK** workflow decodes the keystore during the build, signs `app-debug.apk` with it, and prints the APK's colon-separated **SHA-1** fingerprint in both the job log and Step Summary. (For local builds, you can pass the same `DEBUG_KEYSTORE_PATH`, `DEBUG_KEY_ALIAS`, `DEBUG_STORE_PASSWORD`, and `DEBUG_KEY_PASSWORD` environment variables, or omit them to use `~/.android/debug.keystore`.)
 2. **Sign in & pick/create `"Agent Bridge"` in the app:**
    - Open **Koala Macro Bar** -> **Explore Mode (Google Drive Bridge)** card.
    - Scope note: the app always requests the narrow `https://www.googleapis.com/auth/drive.file` scope for creating/uploading files and **never** requests full Drive write/delete access (`drive`). By default, **Include `drive.readonly` alongside `drive.file`** is enabled so the app can list your existing `"Agent Bridge"` folder and read `step-NNN-action.json` files uploaded by an external agent (such as Mark). Uncheck it if your external agent uses the same OAuth client and you want strict `drive.file`-only access.
