@@ -45,6 +45,9 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Run Unit Tests
+        run: ./gradlew testDebugUnitTest
+
       - name: Decode persistent debug keystore
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
@@ -78,9 +81,6 @@ jobs:
             echo "USING_PERSISTENT_KEYSTORE=false" >> "$GITHUB_ENV"
             echo "::warning::Persistent debug keystore secrets (DEBUG_KEYSTORE_BASE64, DEBUG_KEY_ALIAS, DEBUG_STORE_PASSWORD, DEBUG_KEY_PASSWORD) are not configured; falling back to an ephemeral runner debug keystore."
           fi
-
-      - name: Run Unit Tests
-        run: ./gradlew testDebugUnitTest
 
       - name: Build Debug APK
         env:
