@@ -31,10 +31,29 @@ object ExploreJsonCodec {
         val trimmed = jsonText.trim()
         require(trimmed.isNotEmpty()) { "Action JSON is empty" }
         val obj = JSONObject(trimmed)
+        return parseActionObject(obj, isBatchStep = false)
+    }
 
+    private fun parseActionObject(obj: JSONObject, isBatchStep: Boolean): ExploreAction {
         val actionRaw = (obj.opt("action") as? String)?.trim().orEmpty()
-        require(actionRaw.isNotEmpty()) { "Action JSON missing required 'action' field" }
+        require(actionRaw.isNotEmpty()) {
+            if (isBatchStep) {
+                "Batch step missing required 'action' field"
+            } else {
+                "Action JSON missing required 'action' field"
+            }
+        }
         val actionType = ExploreActionType.fromWireValue(actionRaw)
+
+        if (isBatchStep) {
+            require(
+                actionType != ExploreActionType.BATCH &&
+                    actionType != ExploreActionType.DONE &&
+                    actionType != ExploreActionType.STOP
+            ) {
+                "Action '${actionType.wireValue}' is not allowed inside batch 'steps'"
+            }
+        }
 
         var x: Double? = null
         var y: Double? = null
@@ -44,6 +63,7 @@ object ExploreJsonCodec {
         var y2: Double? = null
         var durationMs: Long? = null
         var globalAction: ExploreGlobalAction? = null
+        var steps: List<ExploreAction> = emptyList()
 
         when (actionType) {
             ExploreActionType.TAP, ExploreActionType.LONG_PRESS -> {
@@ -77,6 +97,37 @@ object ExploreJsonCodec {
                 }
                 globalAction = ExploreGlobalAction.fromWireValue(rawGlobal)
             }
+            ExploreActionType.BATCH -> {
+                require(obj.has("steps") && !obj.isNull("steps")) {
+                    "Action 'batch' requires a non-empty 'steps' array"
+                }
+                val rawSteps = obj.opt("steps")
+                require(rawSteps is JSONArray) {
+                    "Action 'batch' field 'steps' must be a JSON array"
+                }
+                require(rawSteps.length() > 0) {
+                    "Action 'batch' requires a non-empty 'steps' array"
+                }
+                require(rawSteps.length() <= ExploreConstants.MAX_BATCH_STEPS) {
+                    "Action 'batch' supports at most ${ExploreConstants.MAX_BATCH_STEPS} steps (got ${rawSteps.length()})"
+                }
+                val parsedSteps = ArrayList<ExploreAction>(rawSteps.length())
+                for (i in 0 until rawSteps.length()) {
+                    val item = rawSteps.opt(i)
+                    require(item is JSONObject) {
+                        "Batch step at index $i must be a JSON object"
+                    }
+                    try {
+                        parsedSteps.add(parseActionObject(item, isBatchStep = true))
+                    } catch (e: IllegalArgumentException) {
+                        throw IllegalArgumentException(
+                            "Invalid batch step at index $i: ${e.message}",
+                            e
+                        )
+                    }
+                }
+                steps = parsedSteps
+            }
             ExploreActionType.BACK, ExploreActionType.DONE, ExploreActionType.STOP -> Unit
         }
 
@@ -92,7 +143,13 @@ object ExploreJsonCodec {
             null
         }
 
-        val rawDelay = optLongField(obj, "delay_after_ms") ?: ExploreConstants.DEFAULT_DELAY_AFTER_MS
+        // Top-level batch defaults to 0ms extra delay since each sub-step already has its own delay_after_ms.
+        val defaultDelayMs = if (actionType == ExploreActionType.BATCH) {
+            0L
+        } else {
+            ExploreConstants.DEFAULT_DELAY_AFTER_MS
+        }
+        val rawDelay = optLongField(obj, "delay_after_ms") ?: defaultDelayMs
         val delayAfterMs = rawDelay.coerceIn(0L, ExploreConstants.MAX_DELAY_AFTER_MS)
 
         return ExploreAction(
@@ -105,6 +162,7 @@ object ExploreJsonCodec {
             y2 = y2,
             durationMs = durationMs,
             globalAction = globalAction,
+            steps = steps,
             element = element,
             reason = reason,
             delayAfterMs = delayAfterMs
@@ -173,6 +231,33 @@ object ExploreJsonCodec {
             if (entry.y2 != null) item.put("y2", entry.y2)
             if (entry.durationMs != null) item.put("duration_ms", entry.durationMs)
             if (entry.globalAction != null) item.put("global_action", entry.globalAction)
+            if (entry.subActions != null) {
+                val subArr = JSONArray()
+                for (sub in entry.subActions) {
+                    val subObj = JSONObject()
+                    subObj.put("index", sub.index)
+                    subObj.put("action", sub.action)
+                    if (sub.element != null) subObj.put("element", sub.element)
+                    if (sub.reason != null) subObj.put("reason", sub.reason)
+                    if (sub.x != null) subObj.put("x", sub.x)
+                    if (sub.y != null) subObj.put("y", sub.y)
+                    if (sub.x1 != null) subObj.put("x1", sub.x1)
+                    if (sub.y1 != null) subObj.put("y1", sub.y1)
+                    if (sub.x2 != null) subObj.put("x2", sub.x2)
+                    if (sub.y2 != null) subObj.put("y2", sub.y2)
+                    if (sub.durationMs != null) subObj.put("duration_ms", sub.durationMs)
+                    if (sub.globalAction != null) subObj.put("global_action", sub.globalAction)
+                    if (sub.delayAfterMs != null) subObj.put("delay_after_ms", sub.delayAfterMs)
+                    subObj.put("timestamp", sub.timestamp)
+                    subObj.put("status", sub.status)
+                    subArr.put(subObj)
+                }
+                item.put("sub_actions", subArr)
+            }
+            if (entry.interrupted != null) item.put("interrupted", entry.interrupted)
+            if (entry.interruptedAtIndex != null) {
+                item.put("interrupted_at_index", entry.interruptedAtIndex)
+            }
             if (entry.screenW != null) item.put("screen_w", entry.screenW)
             if (entry.screenH != null) item.put("screen_h", entry.screenH)
             item.put("timestamp", entry.timestamp)

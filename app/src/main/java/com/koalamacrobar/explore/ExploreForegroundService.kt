@@ -145,6 +145,7 @@ class ExploreForegroundService : Service() {
         val runConfig = ExploreRunConfig(
             bridgeFolderId = bridgeFolderId,
             maxSteps = ExploreConstants.MAX_STEPS,
+            maxTotalActions = ExploreConstants.MAX_TOTAL_ACTIONS,
             maxDurationMs = ExploreConstants.MAX_DURATION_MS,
             pollIntervalMs = ExploreConstants.POLL_INTERVAL_MS,
             pollTimeoutMs = ExploreConstants.POLL_TIMEOUT_MS

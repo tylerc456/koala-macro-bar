@@ -22,6 +22,8 @@ class ExploreSessionRunnerTest {
     @Test
     fun protocolConstantsMatchHardSafetyCaps() {
         assertEquals(200, ExploreConstants.MAX_STEPS)
+        assertEquals(50, ExploreConstants.MAX_BATCH_STEPS)
+        assertEquals(1000, ExploreConstants.MAX_TOTAL_ACTIONS)
         assertEquals(4L * 60L * 60L * 1000L, ExploreConstants.MAX_DURATION_MS)
         assertEquals(10_000L, ExploreConstants.POLL_INTERVAL_MS)
         assertEquals(30L * 60L * 1000L, ExploreConstants.POLL_TIMEOUT_MS)
@@ -350,6 +352,294 @@ class ExploreSessionRunnerTest {
         val steps = JSONObject(fakeDrive.uploadedTexts["explore-log.json"]!!).getJSONArray("steps")
         assertEquals("gesture_failed", steps.getJSONObject(0).getString("status"))
         assertEquals("quick_settings", steps.getJSONObject(0).getString("global_action"))
+    }
+
+    @Test
+    fun executesBatchSequentiallyHonorsDelaysUploadsNextScreenshotAndLogsSubActions() = runTest {
+        var fakeClockMs = 1_700_000_000_000L
+        val recordedDelays = mutableListOf<Long>()
+        val fakeDevice = FakeExploreDevice(width = 1000, height = 2000)
+        val fakeDrive = FakeExploreDrive(
+            scriptedActions = mapOf(
+                "step-001-action.json" to """
+                    {
+                      "action": "batch",
+                      "element": "open_waveform_and_home",
+                      "reason": "Known menu sequence",
+                      "steps": [
+                        {"action": "tap", "x": 0.85, "y": 0.425, "element": "edit_btn", "delay_after_ms": 500},
+                        {"action": "tap", "x": 0.852, "y": 0.12, "element": "waveform_menu_btn", "delay_after_ms": 500},
+                        {"action": "global", "global_action": "home", "delay_after_ms": 1000}
+                      ]
+                    }
+                """.trimIndent(),
+                "step-002-action.json" to """{"action":"done","reason":"verified batch result"}"""
+            )
+        )
+        val logStore = ExploreLogStore(tempFolder.newFolder("logs_batch"))
+        val runner = ExploreSessionRunner(
+            device = fakeDevice,
+            drive = fakeDrive,
+            logStore = logStore,
+            tempDir = tempFolder.newFolder("cache_batch"),
+            nowMs = { fakeClockMs },
+            sessionFolderNameFormatter = { "2026-12-22-0900" },
+            sleepFn = { ms ->
+                recordedDelays.add(ms)
+                fakeClockMs += ms
+            }
+        )
+
+        val result = runner.run(
+            config = ExploreRunConfig(bridgeFolderId = "bridge_root"),
+            onState = {}
+        )
+
+        assertFalse(result.isError)
+        assertTrue(result.logUploaded)
+        // Batch counts as 1 step; step 2 is the post-batch screenshot + done.
+        assertEquals(2, result.totalSteps)
+        assertEquals(3, result.totalExecutedActions)
+        assertTrue(result.endReason.contains("verified batch result"))
+
+        // All 3 sub-actions executed sequentially without intermediate screenshots.
+        assertEquals(
+            listOf("tap(849.15,849.575)", "tap(851.148,239.88)", "global(home)"),
+            fakeDevice.executedActions
+        )
+        assertEquals(listOf(500L, 500L, 1000L), recordedDelays)
+
+        // Exactly two screenshots uploaded: step-001 before batch, step-002 after batch.
+        assertEquals(
+            listOf("step-001.png", "step-001.json", "step-002.png", "step-002.json", "explore-log.json"),
+            fakeDrive.uploadOrder
+        )
+        assertEquals(
+            "batch open_waveform_and_home",
+            JSONObject(fakeDrive.uploadedTexts["step-002.json"]!!).getString("last_action")
+        )
+
+        val uploadedLog = JSONObject(fakeDrive.uploadedTexts["explore-log.json"]!!)
+        val steps = uploadedLog.getJSONArray("steps")
+        assertEquals(2, steps.length())
+        val batchLog = steps.getJSONObject(0)
+        assertEquals("batch", batchLog.getString("action"))
+        assertEquals("open_waveform_and_home", batchLog.getString("element"))
+        assertEquals("Known menu sequence", batchLog.getString("reason"))
+        assertFalse(batchLog.getBoolean("interrupted"))
+        assertFalse(batchLog.has("interrupted_at_index"))
+        assertEquals("ok", batchLog.getString("status"))
+        val subActions = batchLog.getJSONArray("sub_actions")
+        assertEquals(3, subActions.length())
+        assertEquals(0, subActions.getJSONObject(0).getInt("index"))
+        assertEquals("edit_btn", subActions.getJSONObject(0).getString("element"))
+        assertEquals(1, subActions.getJSONObject(1).getInt("index"))
+        assertEquals("waveform_menu_btn", subActions.getJSONObject(1).getString("element"))
+        assertEquals(2, subActions.getJSONObject(2).getInt("index"))
+        assertEquals("home", subActions.getJSONObject(2).getString("global_action"))
+    }
+
+    @Test
+    fun stopKillSwitchInterruptsBatchBetweenStepsLogsIndexAndUploadsVerificationScreenshot() = runTest {
+        var fakeClockMs = 1_700_000_000_000L
+        val fakeDevice = FakeExploreDevice(width = 1000, height = 2000)
+        val fakeDrive = FakeExploreDrive(
+            scriptedActions = mapOf(
+                "step-001-action.json" to """
+                    {
+                      "action": "batch",
+                      "element": "long_sequence",
+                      "reason": "Run three taps",
+                      "steps": [
+                        {"action": "tap", "x": 0.1, "y": 0.1, "element": "first_btn", "delay_after_ms": 500},
+                        {"action": "tap", "x": 0.5, "y": 0.5, "element": "second_btn", "delay_after_ms": 500},
+                        {"action": "tap", "x": 0.9, "y": 0.9, "element": "third_btn", "delay_after_ms": 500}
+                      ]
+                    }
+                """.trimIndent()
+            )
+        )
+        val logStore = ExploreLogStore(tempFolder.newFolder("logs_batch_stop"))
+        var cancelHook: (() -> Unit)? = null
+        var sleepCount = 0
+
+        val runner = ExploreSessionRunner(
+            device = fakeDevice,
+            drive = fakeDrive,
+            logStore = logStore,
+            tempDir = tempFolder.newFolder("cache_batch_stop"),
+            nowMs = { fakeClockMs },
+            sessionFolderNameFormatter = { "2026-12-22-1000" },
+            sleepFn = { ms ->
+                fakeClockMs += ms
+                sleepCount++
+                if (sleepCount == 1) {
+                    // User hits STOP during delay between sub-step 0 and sub-step 1.
+                    cancelHook?.invoke()
+                    throw CancellationException("User tapped STOP")
+                }
+            }
+        )
+
+        var capturedResult: ExploreSessionResult? = null
+        val job = launch {
+            capturedResult = runner.run(
+                config = ExploreRunConfig(bridgeFolderId = "bridge_root"),
+                onState = {}
+            )
+        }
+        cancelHook = { job.cancel() }
+        job.join()
+
+        assertEquals("Stopped by user", capturedResult?.endReason)
+        assertFalse(capturedResult!!.isError)
+        assertTrue(capturedResult!!.logUploaded)
+        assertEquals(1, capturedResult!!.totalSteps)
+        assertEquals(1, capturedResult!!.totalExecutedActions)
+
+        // Only sub-step 0 executed; sub-steps 1 and 2 were prevented by STOP.
+        assertEquals(1, fakeDevice.executedActions.size)
+
+        // Verification screenshot uploaded after interruption, followed by explore-log.json.
+        assertEquals(
+            listOf("step-001.png", "step-001.json", "step-002.png", "step-002.json", "explore-log.json"),
+            fakeDrive.uploadOrder
+        )
+        assertEquals(
+            "batch long_sequence (interrupted at 1)",
+            JSONObject(fakeDrive.uploadedTexts["step-002.json"]!!).getString("last_action")
+        )
+
+        val logJson = JSONObject(fakeDrive.uploadedTexts["explore-log.json"]!!)
+        assertEquals("Stopped by user", logJson.getString("end_reason"))
+        val batchEntry = logJson.getJSONArray("steps").getJSONObject(0)
+        assertEquals("batch", batchEntry.getString("action"))
+        assertEquals("long_sequence", batchEntry.getString("element"))
+        assertTrue(batchEntry.getBoolean("interrupted"))
+        assertEquals(1, batchEntry.getInt("interrupted_at_index"))
+        assertEquals("interrupted", batchEntry.getString("status"))
+        assertEquals(1, batchEntry.getJSONArray("sub_actions").length())
+        assertEquals("first_btn", batchEntry.getJSONArray("sub_actions").getJSONObject(0).getString("element"))
+    }
+
+    @Test
+    fun enforcesTotalExecutedActionsCapAcrossBatchesAndUploadsVerificationScreenshot() = runTest {
+        var fakeClockMs = 1_700_000_000_000L
+        val fakeDevice = FakeExploreDevice(width = 1000, height = 2000)
+        val fakeDrive = FakeExploreDrive(
+            scriptedActions = mapOf(
+                "step-001-action.json" to """{"action":"back","delay_after_ms":100}""",
+                "step-002-action.json" to """
+                    {
+                      "action": "batch",
+                      "element": "five_backs",
+                      "steps": [
+                        {"action": "back", "delay_after_ms": 100},
+                        {"action": "back", "delay_after_ms": 100},
+                        {"action": "back", "delay_after_ms": 100},
+                        {"action": "back", "delay_after_ms": 100},
+                        {"action": "back", "delay_after_ms": 100}
+                      ]
+                    }
+                """.trimIndent()
+            )
+        )
+        val logStore = ExploreLogStore(tempFolder.newFolder("logs_action_cap"))
+        val runner = ExploreSessionRunner(
+            device = fakeDevice,
+            drive = fakeDrive,
+            logStore = logStore,
+            tempDir = tempFolder.newFolder("cache_action_cap"),
+            nowMs = { fakeClockMs },
+            sessionFolderNameFormatter = { "2026-12-22-1100" },
+            sleepFn = { ms -> fakeClockMs += ms }
+        )
+
+        val result = runner.run(
+            config = ExploreRunConfig(
+                bridgeFolderId = "bridge_root",
+                maxSteps = 200,
+                maxTotalActions = 4
+            ),
+            onState = {}
+        )
+
+        assertFalse(result.isError)
+        assertTrue(result.logUploaded)
+        assertEquals(2, result.totalSteps)
+        assertEquals(4, result.totalExecutedActions)
+        assertEquals(4, fakeDevice.executedActions.size)
+        assertTrue(result.endReason.contains("maximum executed actions cap (4 actions)"))
+
+        // Verification screenshot step-003 uploaded after batch hit the action cap.
+        assertTrue(fakeDrive.uploadedTexts.containsKey("step-003.json"))
+        assertEquals(
+            "batch five_backs (interrupted at 3)",
+            JSONObject(fakeDrive.uploadedTexts["step-003.json"]!!).getString("last_action")
+        )
+
+        val logJson = JSONObject(fakeDrive.uploadedTexts["explore-log.json"]!!)
+        val batchEntry = logJson.getJSONArray("steps").getJSONObject(1)
+        assertEquals("batch", batchEntry.getString("action"))
+        assertTrue(batchEntry.getBoolean("interrupted"))
+        assertEquals(3, batchEntry.getInt("interrupted_at_index"))
+        assertEquals(3, batchEntry.getJSONArray("sub_actions").length())
+    }
+
+    @Test
+    fun batchGestureFailureLogsInterruptedIndexAndUploadsVerificationScreenshot() = runTest {
+        var fakeClockMs = 1_700_000_000_000L
+        val fakeDevice = FakeExploreDevice(width = 1000, height = 2000, failGlobalAction = true)
+        val fakeDrive = FakeExploreDrive(
+            scriptedActions = mapOf(
+                "step-001-action.json" to """
+                    {
+                      "action": "batch",
+                      "element": "tap_then_global",
+                      "steps": [
+                        {"action": "tap", "x": 0.5, "y": 0.5, "element": "ok_btn", "delay_after_ms": 200},
+                        {"action": "global", "global_action": "home", "delay_after_ms": 200},
+                        {"action": "back", "delay_after_ms": 200}
+                      ]
+                    }
+                """.trimIndent()
+            )
+        )
+        val logStore = ExploreLogStore(tempFolder.newFolder("logs_batch_fail"))
+        val runner = ExploreSessionRunner(
+            device = fakeDevice,
+            drive = fakeDrive,
+            logStore = logStore,
+            tempDir = tempFolder.newFolder("cache_batch_fail"),
+            nowMs = { fakeClockMs },
+            sessionFolderNameFormatter = { "2026-12-22-1200" },
+            sleepFn = { ms -> fakeClockMs += ms }
+        )
+
+        val result = runner.run(
+            config = ExploreRunConfig(bridgeFolderId = "bridge_root"),
+            onState = {}
+        )
+
+        assertTrue(result.isError)
+        assertTrue(result.logUploaded)
+        assertEquals(2, fakeDevice.executedActions.size)
+        assertTrue(fakeDrive.uploadedTexts.containsKey("step-002.json"))
+        assertEquals(
+            "batch tap_then_global (interrupted at 1)",
+            JSONObject(fakeDrive.uploadedTexts["step-002.json"]!!).getString("last_action")
+        )
+
+        val batchEntry = JSONObject(fakeDrive.uploadedTexts["explore-log.json"]!!)
+            .getJSONArray("steps")
+            .getJSONObject(0)
+        assertTrue(batchEntry.getBoolean("interrupted"))
+        assertEquals(1, batchEntry.getInt("interrupted_at_index"))
+        assertEquals("gesture_failed", batchEntry.getString("status"))
+        val subActions = batchEntry.getJSONArray("sub_actions")
+        assertEquals(2, subActions.length())
+        assertEquals("ok", subActions.getJSONObject(0).getString("status"))
+        assertEquals("gesture_failed", subActions.getJSONObject(1).getString("status"))
     }
 
     private class FakeExploreDevice(
