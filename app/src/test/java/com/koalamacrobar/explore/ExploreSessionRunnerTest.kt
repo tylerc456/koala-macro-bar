@@ -25,7 +25,7 @@ class ExploreSessionRunnerTest {
         assertEquals(50, ExploreConstants.MAX_BATCH_STEPS)
         assertEquals(1000, ExploreConstants.MAX_TOTAL_ACTIONS)
         assertEquals(4L * 60L * 60L * 1000L, ExploreConstants.MAX_DURATION_MS)
-        assertEquals(10_000L, ExploreConstants.POLL_INTERVAL_MS)
+        assertEquals(2_000L, ExploreConstants.POLL_INTERVAL_MS)
         assertEquals(30L * 60L * 1000L, ExploreConstants.POLL_TIMEOUT_MS)
     }
 
@@ -68,7 +68,7 @@ class ExploreSessionRunnerTest {
         assertTrue(result.endReason.contains("mapped all screens"))
 
         // Verify upload ordering: screenshot uploaded before metadata JSON for step 1.
-        val step1PngIdx = fakeDrive.uploadOrder.indexOf("step-001.png")
+        val step1PngIdx = fakeDrive.uploadOrder.indexOf("step-001.jpg")
         val step1JsonIdx = fakeDrive.uploadOrder.indexOf("step-001.json")
         assertTrue(step1PngIdx >= 0 && step1JsonIdx > step1PngIdx)
 
@@ -411,7 +411,7 @@ class ExploreSessionRunnerTest {
 
         // Exactly two screenshots uploaded: step-001 before batch, step-002 after batch.
         assertEquals(
-            listOf("step-001.png", "step-001.json", "step-002.png", "step-002.json", "explore-log.json"),
+            listOf("step-001.jpg", "step-001.json", "step-002.jpg", "step-002.json", "explore-log.json"),
             fakeDrive.uploadOrder
         )
         assertEquals(
@@ -502,7 +502,7 @@ class ExploreSessionRunnerTest {
 
         // Verification screenshot uploaded after interruption, followed by explore-log.json.
         assertEquals(
-            listOf("step-001.png", "step-001.json", "step-002.png", "step-002.json", "explore-log.json"),
+            listOf("step-001.jpg", "step-001.json", "step-002.jpg", "step-002.json", "explore-log.json"),
             fakeDrive.uploadOrder
         )
         assertEquals(
@@ -684,7 +684,7 @@ class ExploreSessionRunnerTest {
         // No instruction.txt is uploaded; step-001 starts normally.
         assertFalse(fakeDrive.uploadedTexts.containsKey("instruction.txt"))
         assertEquals(
-            listOf("step-001.png", "step-001.json", "explore-log.json"),
+            listOf("step-001.jpg", "step-001.json", "explore-log.json"),
             fakeDrive.uploadOrder
         )
         val step1Json = JSONObject(fakeDrive.uploadedTexts["step-001.json"]!!)

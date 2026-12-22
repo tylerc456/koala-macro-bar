@@ -10,10 +10,10 @@ class ExploreJsonCodecTest {
 
     @Test
     fun stepFileNamesAreZeroPaddedToThreeDigits() {
-        assertEquals("step-001.png", ExploreJsonCodec.stepScreenshotFileName(1))
+        assertEquals("step-001.jpg", ExploreJsonCodec.stepScreenshotFileName(1))
         assertEquals("step-001.json", ExploreJsonCodec.stepMetadataFileName(1))
         assertEquals("step-001-action.json", ExploreJsonCodec.stepActionFileName(1))
-        assertEquals("step-042.png", ExploreJsonCodec.stepScreenshotFileName(42))
+        assertEquals("step-042.jpg", ExploreJsonCodec.stepScreenshotFileName(42))
         assertEquals("step-200-action.json", ExploreJsonCodec.stepActionFileName(200))
     }
 

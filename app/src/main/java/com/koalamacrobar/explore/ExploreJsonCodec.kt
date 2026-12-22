@@ -11,7 +11,7 @@ object ExploreJsonCodec {
         return String.format(Locale.US, "step-%03d", step)
     }
 
-    fun stepScreenshotFileName(step: Int): String = "${formatStepPrefix(step)}.png"
+    fun stepScreenshotFileName(step: Int): String = "${formatStepPrefix(step)}.jpg"
 
     fun stepMetadataFileName(step: Int): String = "${formatStepPrefix(step)}.json"
 
