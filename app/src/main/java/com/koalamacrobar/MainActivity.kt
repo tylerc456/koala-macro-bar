@@ -9,9 +9,11 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.View
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -33,6 +35,11 @@ import com.koalamacrobar.explore.GoogleDriveBridgeClient
 import com.koalamacrobar.overlay.FloatingOverlayService
 import com.koalamacrobar.service.MacroAccessibilityService
 import com.koalamacrobar.service.MacroExecutionBridge
+import com.koalamacrobar.update.ApkDownloadOutcome
+import com.koalamacrobar.update.ApkInstaller
+import com.koalamacrobar.update.GitHubAppUpdater
+import com.koalamacrobar.update.UpdateCheckOutcome
+import com.koalamacrobar.update.UpdateReleaseParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,6 +47,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
@@ -48,6 +56,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var explorePrefs: ExplorePreferences
     private lateinit var driveAuthManager: DriveAuthManager
     private lateinit var driveClient: GoogleDriveBridgeClient
+    private lateinit var appUpdater: GitHubAppUpdater
 
     private lateinit var overlayStatusText: TextView
     private lateinit var a11yStatusText: TextView
@@ -55,6 +64,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var notifStatusText: TextView
     private lateinit var toggleOverlayButton: Button
     private lateinit var toggleExploreButton: Button
+    private lateinit var installedVersionText: TextView
+    private lateinit var updateStatusText: TextView
+    private lateinit var updateProgressBar: ProgressBar
+    private lateinit var checkUpdateButton: Button
     private lateinit var driveAccountStatusText: TextView
     private lateinit var driveSignInOutButton: Button
     private lateinit var driveReadOnlyCheckBox: CheckBox
@@ -65,6 +78,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var jsonEditor: EditText
 
     private var flowJob: Job? = null
+    private var updateJob: Job? = null
+    private var pendingInstallApk: File? = null
+    private var pendingInstallTag: String? = null
 
     private val requestNotificationPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -99,6 +115,25 @@ class MainActivity : AppCompatActivity() {
         refreshExploreSetupUi()
     }
 
+    private val unknownSourcesSettingsLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val apk = pendingInstallApk
+        val tag = pendingInstallTag
+        if (apk != null && apk.exists()) {
+            if (ApkInstaller.canInstallPackages(this)) {
+                pendingInstallApk = null
+                pendingInstallTag = null
+                launchApkInstaller(apk, tag)
+            } else {
+                val msg = "Install unknown apps permission not granted. Enable it and tap UPDATE again."
+                updateStatusText.text = msg
+                updateStatusText.setTextColor(0xFFFBBF24.toInt())
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -107,6 +142,7 @@ class MainActivity : AppCompatActivity() {
         explorePrefs = ExplorePreferences(this)
         driveAuthManager = DriveAuthManager(this, explorePrefs)
         driveClient = GoogleDriveBridgeClient(tokenProvider = driveAuthManager)
+        appUpdater = GitHubAppUpdater()
 
         overlayStatusText = findViewById(R.id.tvOverlayStatus)
         a11yStatusText = findViewById(R.id.tvA11yStatus)
@@ -114,6 +150,10 @@ class MainActivity : AppCompatActivity() {
         notifStatusText = findViewById(R.id.tvNotifStatus)
         toggleOverlayButton = findViewById(R.id.btnToggleOverlay)
         toggleExploreButton = findViewById(R.id.btnToggleExplore)
+        installedVersionText = findViewById(R.id.tvInstalledVersion)
+        updateStatusText = findViewById(R.id.tvUpdateStatus)
+        updateProgressBar = findViewById(R.id.pbUpdateProgress)
+        checkUpdateButton = findViewById(R.id.btnCheckUpdate)
         driveAccountStatusText = findViewById(R.id.tvDriveAccountStatus)
         driveSignInOutButton = findViewById(R.id.btnDriveSignInOut)
         driveReadOnlyCheckBox = findViewById(R.id.cbDriveReadOnlyScope)
@@ -122,6 +162,13 @@ class MainActivity : AppCompatActivity() {
         exploreLogPathText = findViewById(R.id.tvExploreLogPath)
         jsonPathText = findViewById(R.id.tvJsonPath)
         jsonEditor = findViewById(R.id.etMacrosJson)
+
+        val versionLabel = UpdateReleaseParser.formatInstalledVersion(
+            versionName = BuildConfig.VERSION_NAME,
+            buildNumber = BuildConfig.BUILD_NUMBER,
+            commitSha = BuildConfig.COMMIT_SHA
+        )
+        installedVersionText.text = "Installed: $versionLabel"
 
         jsonPathText.text = repository.getFilePath()
         exploreLogPathText.text = "Local log: ${ExploreLogStore(filesDir).logFile.absolutePath}"
@@ -161,6 +208,10 @@ class MainActivity : AppCompatActivity() {
             } else {
                 confirmAndStartExplore()
             }
+        }
+
+        checkUpdateButton.setOnClickListener {
+            startManualUpdateCheck()
         }
 
         driveSignInOutButton.setOnClickListener {
@@ -231,6 +282,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        updateJob?.cancel()
         flowJob?.cancel()
         uiScope.cancel()
         super.onDestroy()
@@ -650,5 +702,140 @@ class MainActivity : AppCompatActivity() {
         return enabledServices.split(':')
             .mapNotNull { ComponentName.unflattenFromString(it) }
             .any { it == expectedComponent }
+    }
+
+    private fun startManualUpdateCheck() {
+        if (updateJob?.isActive == true) return
+
+        pendingInstallApk = null
+        pendingInstallTag = null
+
+        if (!ApkInstaller.hasNetworkConnectivity(this)) {
+            val msg = "No network connection."
+            updateStatusText.text = msg
+            updateStatusText.setTextColor(0xFFFBBF24.toInt())
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            return
+        }
+
+        updateJob = uiScope.launch {
+            checkUpdateButton.isEnabled = false
+            checkUpdateButton.text = getString(R.string.btn_update_checking)
+            updateProgressBar.visibility = View.VISIBLE
+            updateProgressBar.isIndeterminate = true
+            updateStatusText.text = "Checking GitHub Releases..."
+            updateStatusText.setTextColor(0xFFCBD5E1.toInt())
+
+            try {
+                when (val checkResult = appUpdater.checkLatestRelease()) {
+                    is UpdateCheckOutcome.AlreadyUpToDate -> {
+                        updateStatusText.text =
+                            "Up to date (latest: ${checkResult.latestRelease.tagName})"
+                        updateStatusText.setTextColor(0xFF34D399.toInt())
+                        Toast.makeText(
+                            this@MainActivity,
+                            getString(R.string.toast_already_latest),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    is UpdateCheckOutcome.Failure -> {
+                        updateStatusText.text = checkResult.userMessage
+                        updateStatusText.setTextColor(0xFFFBBF24.toInt())
+                        Toast.makeText(
+                            this@MainActivity,
+                            checkResult.userMessage,
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    is UpdateCheckOutcome.UpdateAvailable -> {
+                        val release = checkResult.release
+                        checkUpdateButton.text = getString(R.string.btn_update_downloading)
+                        updateStatusText.text = "Downloading ${release.tagName}..."
+                        updateStatusText.setTextColor(0xFF38BDF8.toInt())
+
+                        val downloadResult = appUpdater.downloadApk(
+                            release = release,
+                            updatesDir = ApkInstaller.getUpdatesDir(this@MainActivity)
+                        ) { progress ->
+                            runOnUiThread {
+                                if (isDestroyed || isFinishing) return@runOnUiThread
+                                val pct = progress.percent
+                                if (pct != null) {
+                                    updateProgressBar.isIndeterminate = false
+                                    updateProgressBar.progress = pct
+                                    val downloaded = ApkInstaller.formatBytes(progress.bytesDownloaded)
+                                    val total = ApkInstaller.formatBytes(
+                                        progress.totalBytes ?: progress.bytesDownloaded
+                                    )
+                                    updateStatusText.text =
+                                        "Downloading ${release.tagName}... $pct% ($downloaded / $total)"
+                                } else {
+                                    updateProgressBar.isIndeterminate = true
+                                    val downloaded = ApkInstaller.formatBytes(progress.bytesDownloaded)
+                                    updateStatusText.text =
+                                        "Downloading ${release.tagName}... $downloaded"
+                                }
+                            }
+                        }
+
+                        when (downloadResult) {
+                            is ApkDownloadOutcome.Failure -> {
+                                updateStatusText.text = downloadResult.userMessage
+                                updateStatusText.setTextColor(0xFFFBBF24.toInt())
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    downloadResult.userMessage,
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                            is ApkDownloadOutcome.Success -> {
+                                val apkFile = downloadResult.apkFile
+                                if (!ApkInstaller.canInstallPackages(this@MainActivity)) {
+                                    pendingInstallApk = apkFile
+                                    pendingInstallTag = release.tagName
+                                    val msg =
+                                        "Allow 'Install unknown apps' for Koala Macro Bar to install ${release.tagName}."
+                                    updateStatusText.text = msg
+                                    updateStatusText.setTextColor(0xFFFBBF24.toInt())
+                                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                                    runCatching {
+                                        unknownSourcesSettingsLauncher.launch(
+                                            ApkInstaller.createUnknownSourcesSettingsIntent(this@MainActivity)
+                                        )
+                                    }.onFailure {
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            "Open Settings -> Apps -> Koala Macro Bar -> Install unknown apps.",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                } else {
+                                    launchApkInstaller(apkFile, release.tagName)
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                checkUpdateButton.isEnabled = true
+                checkUpdateButton.text = getString(R.string.btn_update)
+                updateProgressBar.visibility = View.GONE
+                updateProgressBar.isIndeterminate = false
+                updateProgressBar.progress = 0
+            }
+        }
+    }
+
+    private fun launchApkInstaller(apkFile: File, releaseTag: String?) {
+        val label = releaseTag ?: apkFile.name
+        ApkInstaller.launchInstaller(this, apkFile).onSuccess {
+            updateStatusText.text = "Downloaded $label — tap Install on the Android prompt."
+            updateStatusText.setTextColor(0xFF34D399.toInt())
+        }.onFailure { error ->
+            val msg = "Could not open package installer: ${error.message ?: "unknown error"}"
+            updateStatusText.text = msg
+            updateStatusText.setTextColor(0xFFFBBF24.toInt())
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        }
     }
 }

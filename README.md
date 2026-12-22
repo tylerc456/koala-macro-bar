@@ -26,6 +26,9 @@ A minimal Android 14+ (API 34+, no root) Kotlin app that renders a compact alway
 5. **Pre-populated `4-Slice Blue` Macro & Editable `ask_muse` Settings**
    - Seeded from `app/src/main/assets/macros.json` into app internal storage (`filesDir/macros.json`) on first launch.
    - Editable directly in the app's built-in `macros.json` editor or via Calibration Mode (including `ask_muse` normalized coordinates and settle delays).
+6. **Manual In-App Self-Update (GitHub Releases)**
+   - Dashboard **App Update** card displays the currently installed version/build and a manual **UPDATE** button (no automatic background checks or downloads).
+   - Queries GitHub Releases (`tylerc456/koala-macro-bar`), downloads `app-debug.apk` with live progress, handles the `REQUEST_INSTALL_PACKAGES` permission prompt, and opens Android's system package installer via `FileProvider` so updates install in place with the same signing key.
 
 ---
 
@@ -62,22 +65,29 @@ koala-macro-bar/
 │       │   │   │   ├── CalibrationCaptureView.kt
 │       │   │   │   ├── CalibrationOverlayController.kt
 │       │   │   │   └── FloatingOverlayService.kt
-│       │   │   └── service/
-│       │   │       ├── MacroAccessibilityService.kt
-│       │   │       └── MacroExecutionBridge.kt
+│       │   │   ├── service/
+│       │   │   │   ├── MacroAccessibilityService.kt
+│       │   │   │   └── MacroExecutionBridge.kt
+│       │   │   └── update/
+│       │   │       ├── AppUpdater.kt
+│       │   │       └── UpdateReleaseParser.kt
 │       │   └── res/
 │       │       ├── drawable/
 │       │       ├── layout/
 │       │       ├── mipmap-anydpi-v26/
 │       │       ├── values/
-│       │       └── xml/accessibility_service_config.xml
+│       │       └── xml/
+│       │           ├── accessibility_service_config.xml
+│       │           └── file_provider_paths.xml
 │       └── test/java/com/koalamacrobar/
 │           ├── data/MacroJsonCodecTest.kt
-│           └── explore/
-│               ├── AskMuseSequenceRunnerTest.kt
-│               ├── DriveBridgeClientTest.kt
-│               ├── ExploreJsonCodecTest.kt
-│               └── ExploreSessionRunnerTest.kt
+│           ├── explore/
+│           │   ├── AskMuseSequenceRunnerTest.kt
+│           │   ├── DriveBridgeClientTest.kt
+│           │   ├── ExploreJsonCodecTest.kt
+│           │   └── ExploreSessionRunnerTest.kt
+│           └── update/
+│               └── UpdateReleaseParserTest.kt
 ├── build.gradle.kts
 ├── settings.gradle.kts
 └── gradle.properties
@@ -115,6 +125,33 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```bash
 ./gradlew assembleRelease
 ```
+
+---
+
+## Self-Update & CI Release Flow
+
+### Automated GitHub Releases on `main`
+Every push to `main` runs `.github/workflows/build-debug-apk.yml`:
+1. **`build-debug-apk` job (`permissions: contents: read`):**
+   - Runs unit tests (`./gradlew testDebugUnitTest`).
+   - Passes `CI_BUILD_NUMBER=${{ github.run_number }}` and `CI_COMMIT_SHA=${{ github.sha }}` to `./gradlew assembleDebug`, which embeds the run number into `versionCode` and `BuildConfig.BUILD_NUMBER` (local builds default to `BUILD_NUMBER = 0` and `versionCode = 1`).
+   - Signs the APK with the persistent debug keystore secrets, prints the signing certificate SHA-1/SHA-256 fingerprints, and uploads `app-debug-apk` as a workflow artifact.
+2. **`publish-release` job (`permissions: contents: write`, `push` to `main` only — skipped on pull requests):**
+   - Downloads the built `app-debug.apk` artifact and publishes a GitHub Release tagged `build-<run_number>` with `app-debug.apk` attached, including the run number and commit SHA in the release title and notes.
+
+### Updating on Your Phone
+Self-updates are strictly manual — the app never auto-checks on startup and never auto-downloads in the background.
+
+1. Open **Koala Macro Bar** on your phone. The **App Update** card near the top of the dashboard displays the currently installed version (e.g., `Installed: v1.0.0 (build 24 · 8067f59)` or `Installed: v1.0.0 (local build 0)`).
+2. Tap **UPDATE**:
+   - The app queries `https://api.github.com/repos/tylerc456/koala-macro-bar/releases/latest` (public repo, no auth token) and compares the release's `build-<run_number>` tag against the installed `BuildConfig.BUILD_NUMBER`.
+   - If the installed build is already current, the app toasts **`Already on latest build`**.
+   - If a newer build is available, the app downloads `app-debug.apk` into app-specific cache storage (`cacheDir/updates/`) with a live progress bar.
+3. **One-time permission (`REQUEST_INSTALL_PACKAGES`):**
+   - If **Install unknown apps** is not yet allowed for Koala Macro Bar, the app shows a toast and opens Android's **Install unknown apps** settings screen for this app. Toggle **Allow from this source** ON and navigate back — the installer opens automatically for the downloaded APK.
+4. **Confirm Install:**
+   - Android displays its system package installer prompt via `FileProvider`. Tap **Install** once to upgrade in place.
+   - Because CI builds are signed with the same persistent debug keystore, in-place upgrades preserve your accessibility/overlay permissions, Drive sign-in, and `macros.json`.
 
 ---
 

@@ -79,11 +79,16 @@ jobs:
             echo "::warning::Persistent debug keystore secrets (DEBUG_KEYSTORE_BASE64, DEBUG_KEY_ALIAS, DEBUG_STORE_PASSWORD, DEBUG_KEY_PASSWORD) are not configured; falling back to an ephemeral runner debug keystore."
           fi
 
+      - name: Run Unit Tests
+        run: ./gradlew testDebugUnitTest
+
       - name: Build Debug APK
         env:
           DEBUG_KEY_ALIAS: ${{ secrets.DEBUG_KEY_ALIAS }}
           DEBUG_STORE_PASSWORD: ${{ secrets.DEBUG_STORE_PASSWORD }}
           DEBUG_KEY_PASSWORD: ${{ secrets.DEBUG_KEY_PASSWORD }}
+          CI_BUILD_NUMBER: ${{ github.run_number }}
+          CI_COMMIT_SHA: ${{ github.sha }}
         run: ./gradlew assembleDebug
 
       - name: Print Signing Certificate SHA-1 Fingerprint
@@ -143,3 +148,57 @@ jobs:
           name: app-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-debug-apk
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download app-debug.apk artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: app-debug-apk
+          path: release-assets
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_NUMBER: ${{ github.run_number }}
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          APK_FILE="release-assets/app-debug.apk"
+          if [ ! -f "$APK_FILE" ]; then
+            echo "Expected APK asset not found at ${APK_FILE}" >&2
+            exit 1
+          fi
+
+          TAG="build-${RUN_NUMBER}"
+          SHORT_SHA="${COMMIT_SHA:0:7}"
+          RELEASE_TITLE="Build #${RUN_NUMBER} (${SHORT_SHA})"
+          RELEASE_NOTES=$(cat <<EOF
+          Automated debug APK build from \`main\`.
+
+          - **Build / Run Number:** \`${RUN_NUMBER}\`
+          - **Tag:** \`${TAG}\`
+          - **Commit SHA:** \`${COMMIT_SHA}\`
+          - **Workflow Run:** ${RUN_URL}
+          EOF
+          )
+
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_FILE" --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "$TAG" --repo "${GITHUB_REPOSITORY}" --title "$RELEASE_TITLE" --notes "$RELEASE_NOTES" --latest
+          else
+            gh release create "$TAG" "$APK_FILE" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "$COMMIT_SHA" \
+              --title "$RELEASE_TITLE" \
+              --notes "$RELEASE_NOTES" \
+              --latest
+          fi
