@@ -8,7 +8,7 @@ A minimal Android 14+ (API 34+, no root) Kotlin app that renders a compact alway
 
 1. **Floating Overlay Service (`SYSTEM_ALERT_WINDOW`)**
    - Compact vertical pill (`FloatingOverlayService`) running as an Android 14+ `specialUse` foreground service.
-   - Drag handle (`≡`) with screen-bound clamping, accessibility status indicator dot, dynamic macro buttons loaded from `macros.json`, **EXPLORE** trigger, instant red **STOP** button (kills macros and Explore sessions immediately), **CAL** shortcut, and **Minimize** (`—`) toggle that collapses into a draggable `K` bubble.
+   - Drag handle (`≡`) with screen-bound clamping, accessibility status indicator dot, dynamic macro buttons loaded from `macros.json`, **ASK** (one-tap voice instruction + Explore), **EXPLORE** trigger, instant red **STOP** button (kills macros and Explore sessions immediately), **CAL** shortcut, and **Minimize** (`—`) toggle that collapses into a draggable `K` bubble.
 2. **Accessibility Gesture & Screenshot Runner (`MacroAccessibilityService`)**
    - Runs ordered tap sequences via `AccessibilityService.dispatchGesture()` with per-step `delay_ms` (and optional `tap_duration_ms`), plus `long_press`, `swipe`, `GLOBAL_ACTION_BACK`, and global system actions (`home`, `recents`, `notifications`, `quick_settings`) for Explore Mode.
    - Captures native-resolution PNG screenshots via `AccessibilityService.takeScreenshot()` (Android 11+, no `MediaProjection`) when Explore Mode is active.
@@ -18,9 +18,10 @@ A minimal Android 14+ (API 34+, no root) Kotlin app that renders a compact alway
    - Fullscreen edge-to-edge coordinate capture layer (`event.rawX`, `event.rawY` aligned 1:1 with `dispatchGesture`).
    - Cycle through named targets (`edit_btn`, `tools_btn`, `auto_chop_btn`, `slices_4`, `color_blue`, `loop_toggle`), add new named targets (`+`), and toggle **Navigate App (Passthrough)** vs **Arm Tap Capture** so you can open nested app submenus between captures.
    - Every captured tap is saved atomically to `macros.json`.
-4. **Explore Mode (Google Drive Agent Bridge)**
-   - Lets an external agent (such as Mark) autonomously explore another app (e.g., Koala Sampler) overnight via a shared Google Drive folder (`Agent Bridge/explore/<YYYY-MM-DD-HHMM>/`).
-   - **Zero on-device vision APIs or API keys** — the phone only captures screenshots, uploads them, polls for JSON action instructions, and executes gestures.
+4. **Explore Mode (Google Drive Agent Bridge) & "ASK MARK" Voice Flow**
+   - Lets an external agent (such as Mark) autonomously explore or drive another app (e.g., Koala Sampler) via a shared Google Drive folder (`Agent Bridge/explore/<YYYY-MM-DD-HHMM>/`).
+   - One-tap **ASK** button on the floating bar captures a spoken instruction via Android `SpeechRecognizer` over the active app, uploads `instruction.txt` + `step-001.json` (`instruction` field), and starts driving immediately.
+   - **Zero on-device vision APIs or API keys** — the phone only captures screenshots (plus optional voice transcript via Android speech recognition), uploads them, polls for JSON action instructions, and executes gestures.
    - Runs as a dedicated foreground service (`ExploreForegroundService`) with a WakeLock + `FLAG_KEEP_SCREEN_ON` overlay banner (`"Exploring - step N - tap STOP to end"`), retry/backoff on transient Drive/network errors, hard safety caps, and an auditable local + Drive `explore-log.json`.
 5. **Pre-populated `4-Slice Blue Loop` Macro**
    - Seeded from `app/src/main/assets/macros.json` into app internal storage (`filesDir/macros.json`) on first launch.
@@ -45,6 +46,9 @@ koala-macro-bar/
 │       │   │   │   ├── MacroModels.kt
 │       │   │   │   └── MacroRepository.kt
 │       │   │   ├── explore/
+│       │   │   │   ├── AskVoiceActivity.kt
+│       │   │   │   ├── AskVoiceCoordinator.kt
+│       │   │   │   ├── AskVoiceOverlayController.kt
 │       │   │   │   ├── DriveAuthManager.kt
 │       │   │   │   ├── DriveBridgeClient.kt
 │       │   │   │   ├── ExploreBannerController.kt
@@ -175,12 +179,25 @@ The app contains **no vision models, no LLM calls, and no API keys**. It acts pu
 
 ### How to Start & Stop an Explore Session
 1. Open the target app (e.g., **Koala Sampler**) and load a **test project**.
-2. Start Explore Mode from either:
-   - The **EXPLORE** button on the floating macro bar, OR
+2. Start Explore Mode from:
+   - The **ASK** button on the floating macro bar to speak a voice instruction and immediately start driving (see **ASK MARK (Voice Instruction Flow)** below),
+   - The **EXPLORE** button on the floating macro bar for a standard session with no voice prompt, OR
    - The **Start Explore Mode** button on the main dashboard (confirm the test-project safety prompt and switch to the target app).
 3. While active, a persistent top overlay banner displays:
    `Exploring - step N - tap STOP to end`
-4. **Instant Kill Switch:** Tap **STOP** on the persistent banner, **STOP** on the floating macro bar, **STOP Explore** in the ongoing notification, or **Stop Explore Mode** in the dashboard to end the session immediately (including interrupting a running `batch` between steps).
+4. **Instant Kill Switch:** Tap **STOP** on the persistent banner, **STOP** on the floating macro bar, **STOP Explore** in the ongoing notification, or **Stop Explore Mode** in the dashboard to end the session immediately (including interrupting voice capture or a running `batch` between steps).
+
+### ASK MARK (Voice Instruction Flow)
+Tapping **ASK** on the floating macro bar lets you give the external agent (Mark) a spoken goal in one tap without switching apps or typing:
+1. **Starts Explore immediately:** The Explore foreground service, WakeLock, persistent top banner, and **STOP** kill switch activate right away, keeping both the Explore banner and floating macro bar visible over the foreground app.
+2. **Transparent trampoline & `SpeechRecognizer`:** Because Android 14+ restricts background services from requesting runtime permissions or initiating while-in-use microphone access, the app launches a transparent, no-animation trampoline Activity (`AskVoiceActivity`, `taskAffinity=""`, `excludeFromRecents="true"`). It checks/requests `RECORD_AUDIO`, runs Android's `SpeechRecognizer` (`ACTION_RECOGNIZE_SPEECH`, `LANGUAGE_MODEL_FREE_FORM`, `EXTRA_PARTIAL_RESULTS = true`), and finishes immediately when capture completes — returning focus directly to the underlying app without pulling `MainActivity` forward.
+3. **Live transcript overlay card:** While listening, a small translucent card appears beneath the Explore banner displaying live partial transcripts plus **Cancel** and **Done** buttons. Recognition finishes when you tap **Done**, when Android emits a final result, or after a silence timeout.
+4. **Uploads instruction + screenshot:** Once the voice card dismisses, the app uploads `instruction.txt` (UTF-8 plain text) to the session folder before `step-001.png` / `step-001.json`, includes `"instruction"` in `step-001.json`, and logs the instruction in `explore-log.json`.
+5. **Fallback behavior (never crashes or hangs):**
+   - **Cancel / Back:** Still starts the Explore session with no `instruction.txt` (so the agent observes and waits) and displays the toast `"Explore started without instruction"`.
+   - **Permission denied / recognition unavailable / recognition errors (`ERROR_NO_MATCH`, `ERROR_SPEECH_TIMEOUT`, network, busy, audio, server):** Shows an explanatory toast and falls back to starting the Explore session without an instruction.
+   - **Existing `EXPLORE` button:** Completely unchanged — starts an Explore session directly without voice capture or `instruction.txt`.
+6. **`RECORD_AUDIO` permission rationale:** Declared in `AndroidManifest.xml` (alongside `<queries>` for `android.speech.RecognitionService` for Android 11+ package visibility) and requested at runtime only when you tap **ASK**. Audio is streamed solely to Android's system `SpeechRecognizer` for on-the-fly speech-to-text; no audio is recorded in the background, saved to disk, or uploaded to Google Drive.
 
 ### Drive File Protocol
 
@@ -190,8 +207,9 @@ Each session creates a unique subfolder inside your `"Agent Bridge"` folder so r
 Agent Bridge/
 └── explore/
     └── <YYYY-MM-DD-HHMM>/          (appends -02, -03, ... if started within the same minute)
+        ├── instruction.txt          Optional UTF-8 voice transcript (ASK flow; uploaded before step-001)
         ├── step-001.png             Native-resolution PNG screenshot (uploaded first)
-        ├── step-001.json            Step metadata (uploaded after PNG is ready)
+        ├── step-001.json            Step metadata (uploaded after PNG is ready; includes "instruction" if present)
         ├── step-001-action.json     Written by the external agent (polled every 10s)
         ├── step-002.png
         ├── step-002.json
@@ -199,6 +217,9 @@ Agent Bridge/
         ├── ...
         └── explore-log.json         Uploaded at session end (also written locally after every step)
 ```
+
+#### App -> Agent: `instruction.txt` *(optional, ASK flow only)*
+When started via **ASK** with a recognized transcript, uploaded as `text/plain; charset=utf-8` to the session folder **before** `step-001.png` and `step-001.json` so the agent can read the user's goal immediately when `step-001.json` appears. Omitted when started via **EXPLORE** or when voice capture was cancelled/unavailable.
 
 #### App -> Agent: `step-NNN.json`
 Uploaded immediately after `step-NNN.png`:
@@ -208,13 +229,15 @@ Uploaded immediately after `step-NNN.png`:
   "screen_w": 1080,
   "screen_h": 2400,
   "last_action": "start",
-  "timestamp": "2026-12-22T05:30:00Z"
+  "timestamp": "2026-12-22T05:30:00Z",
+  "instruction": "Chop pad 1 into 4 blue slices"
 }
 ```
 - `step`: 1-based step counter (`NNN` is 3-digit zero-padded in filenames, e.g., `step-001.png`, `step-001.json`).
 - `screen_w`, `screen_h`: native pixel dimensions of the captured screenshot.
 - `last_action`: `"start"` on step 1, then `"tap <element>"`, `"long_press <element>"`, `"swipe <element>"`, `"back"`, `"global <global_action>"`, or `"batch <element>"` (appending `"(interrupted at <index>)"` if a batch stopped early) on subsequent steps.
 - `timestamp`: ISO-8601 UTC timestamp.
+- `instruction` *(optional, step 1 only)*: included on `step-001.json` when a voice transcript was captured via **ASK**; omitted otherwise and on subsequent steps.
 
 #### Agent -> App: `step-NNN-action.json`
 Polled every **10 seconds**. Supported `action` values are `"tap"`, `"long_press"`, `"swipe"`, `"back"`, `"global"`, `"batch"`, `"done"`, and `"stop"`:
@@ -295,7 +318,7 @@ Batch (execute a known multi-step sequence, then upload one verification screens
 ```
 
 #### Audit Log: `explore-log.json`
-Written atomically after every step to `/data/data/com.koalamacrobar/files/explore-log.json` and uploaded to `explore/<YYYY-MM-DD-HHMM>/explore-log.json` when the session ends — so every step (`step`, `action`, `element`, `reason`, `x`, `y`, `x1`, `y1`, `x2`, `y2`, `duration_ms`, `global_action`, `screen_w`, `screen_h`, `timestamp`, `status`) and the end reason remain auditable even if Drive fails midway. For `"batch"` steps, the log entry also includes `sub_actions` (the ordered list of executed sub-actions with their 0-based `index`, parameters, `delay_after_ms`, `timestamp`, and `status`), `interrupted` (`true`/`false`), and `interrupted_at_index` when interrupted.
+Written atomically after every step to `/data/data/com.koalamacrobar/files/explore-log.json` and uploaded to `explore/<YYYY-MM-DD-HHMM>/explore-log.json` when the session ends — recording the session-level `instruction` (the spoken transcript string, or `null` if started without an instruction), every step (`step`, `action`, `element`, `reason`, `x`, `y`, `x1`, `y1`, `x2`, `y2`, `duration_ms`, `global_action`, `screen_w`, `screen_h`, `timestamp`, `status`), and the end reason even if Drive fails midway. For `"batch"` steps, the log entry also includes `sub_actions` (the ordered list of executed sub-actions with their 0-based `index`, parameters, `delay_after_ms`, `timestamp`, and `status`), `interrupted` (`true`/`false`), and `interrupted_at_index` when interrupted.
 
 ### Safety Caps & Reliability
 - **Maximum steps:** `200` steps per session (each `batch` counts as 1 step).

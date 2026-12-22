@@ -65,7 +65,8 @@ data class ExploreRunConfig(
     val maxDurationMs: Long = ExploreConstants.MAX_DURATION_MS,
     val pollIntervalMs: Long = ExploreConstants.POLL_INTERVAL_MS,
     val pollTimeoutMs: Long = ExploreConstants.POLL_TIMEOUT_MS,
-    val maxUploadRetryWindowMs: Long = 10L * 60L * 1000L
+    val maxUploadRetryWindowMs: Long = 10L * 60L * 1000L,
+    val instruction: String? = null
 )
 
 data class ExploreSessionResult(
@@ -166,9 +167,46 @@ class ExploreSessionRunner(
                 )
             }
 
+            val normalizedInstruction = config.instruction?.trim()?.takeIf { it.isNotEmpty() }
+
             sessionFolderId = sessionFolder.id
             sessionId = sessionFolder.name
-            logStore.startSession(sessionId = sessionFolder.name, startedAtIso = nowIso())
+            logStore.startSession(
+                sessionId = sessionFolder.name,
+                startedAtIso = nowIso(),
+                instruction = normalizedInstruction
+            )
+
+            if (normalizedInstruction != null) {
+                onState(
+                    ExploreState.Running(
+                        sessionId = sessionFolder.name,
+                        step = 0,
+                        phase = "Uploading ${ExploreConstants.INSTRUCTION_FILE_NAME}"
+                    )
+                )
+                runWithTransientRetry(
+                    deadlineMs = deadlineMs,
+                    maxWindowMs = config.maxUploadRetryWindowMs,
+                    onRetry = { msg ->
+                        onState(
+                            ExploreState.Running(
+                                sessionId = sessionFolder.name,
+                                step = 0,
+                                phase = "Uploading ${ExploreConstants.INSTRUCTION_FILE_NAME}",
+                                detail = msg
+                            )
+                        )
+                    }
+                ) {
+                    drive.uploadText(
+                        parentId = sessionFolder.id,
+                        fileName = ExploreConstants.INSTRUCTION_FILE_NAME,
+                        mimeType = "text/plain; charset=utf-8",
+                        content = normalizedInstruction
+                    )
+                }
+            }
 
             var lastAction = "start"
 
@@ -266,7 +304,8 @@ class ExploreSessionRunner(
                         screenW = captured.width,
                         screenH = captured.height,
                         lastAction = lastAction,
-                        timestamp = nowIso()
+                        timestamp = nowIso(),
+                        instruction = if (step == 1) normalizedInstruction else null
                     )
                     val metaJson = ExploreJsonCodec.serializeStepMetadata(stepMeta)
 

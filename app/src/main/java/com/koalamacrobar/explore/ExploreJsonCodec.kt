@@ -24,6 +24,10 @@ object ExploreJsonCodec {
         obj.put("screen_h", metadata.screenH)
         obj.put("last_action", metadata.lastAction)
         obj.put("timestamp", metadata.timestamp)
+        val cleanInstruction = metadata.instruction?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanInstruction != null) {
+            obj.put("instruction", cleanInstruction)
+        }
         return obj.toString(2) + "\n"
     }
 
@@ -214,6 +218,8 @@ object ExploreJsonCodec {
         if (log.endReason != null) {
             root.put("end_reason", log.endReason)
         }
+        val cleanInstruction = log.instruction?.trim()?.takeIf { it.isNotEmpty() }
+        root.put("instruction", cleanInstruction ?: JSONObject.NULL)
         root.put("total_steps", log.steps.size)
 
         val arr = JSONArray()

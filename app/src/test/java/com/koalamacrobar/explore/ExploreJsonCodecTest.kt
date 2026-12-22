@@ -32,6 +32,45 @@ class ExploreJsonCodecTest {
         assertEquals(2400, parsed.getInt("screen_h"))
         assertEquals("tap edit_btn", parsed.getString("last_action"))
         assertEquals("2026-12-22T05:30:00Z", parsed.getString("timestamp"))
+        assertEquals(false, parsed.has("instruction"))
+    }
+
+    @Test
+    fun serializeStepMetadataIncludesInstructionOnlyWhenPresent() {
+        val withInstruction = ExploreStepMetadata(
+            step = 1,
+            screenW = 1080,
+            screenH = 2400,
+            lastAction = "start",
+            timestamp = "2026-12-22T05:30:00Z",
+            instruction = "  Chop pad 1 into 4 blue slices  "
+        )
+        val parsedWith = JSONObject(ExploreJsonCodec.serializeStepMetadata(withInstruction))
+        assertEquals("Chop pad 1 into 4 blue slices", parsedWith.getString("instruction"))
+
+        val withBlank = withInstruction.copy(instruction = "   ")
+        val parsedBlank = JSONObject(ExploreJsonCodec.serializeStepMetadata(withBlank))
+        assertEquals(false, parsedBlank.has("instruction"))
+    }
+
+    @Test
+    fun serializeSessionLogLogsInstructionAndItsAbsence() {
+        val withInstruction = ExploreSessionLog(
+            sessionId = "2026-12-22-0700",
+            startedAt = "2026-12-22T07:00:00Z",
+            instruction = "Open Koala settings and enable MIDI"
+        )
+        val parsedWith = JSONObject(ExploreJsonCodec.serializeSessionLog(withInstruction))
+        assertEquals("Open Koala settings and enable MIDI", parsedWith.getString("instruction"))
+
+        val withoutInstruction = ExploreSessionLog(
+            sessionId = "2026-12-22-0701",
+            startedAt = "2026-12-22T07:01:00Z",
+            instruction = null
+        )
+        val parsedWithout = JSONObject(ExploreJsonCodec.serializeSessionLog(withoutInstruction))
+        assertEquals(true, parsedWithout.has("instruction"))
+        assertEquals(true, parsedWithout.isNull("instruction"))
     }
 
     @Test
