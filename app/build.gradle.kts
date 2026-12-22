@@ -7,12 +7,28 @@ android {
     namespace = "com.koalamacrobar"
     compileSdk = 35
 
+    val ciBuildNumber = providers.environmentVariable("CI_BUILD_NUMBER").orNull
+        ?.trim()
+        ?.toIntOrNull()
+        ?.takeIf { it > 0 }
+        ?: 0
+
+    val ciCommitSha = providers.environmentVariable("CI_COMMIT_SHA").orNull
+        ?.trim()
+        ?.take(7)
+        ?.takeIf { it.matches(Regex("^[0-9a-fA-F]{7}$")) }
+        ?: ""
+
     defaultConfig {
         applicationId = "com.koalamacrobar"
         minSdk = 34
         targetSdk = 35
-        versionCode = 1
+        versionCode = if (ciBuildNumber > 0) ciBuildNumber else 1
         versionName = "1.0.0"
+
+        buildConfigField("int", "BUILD_NUMBER", ciBuildNumber.toString())
+        buildConfigField("String", "COMMIT_SHA", "\"$ciCommitSha\"")
+        buildConfigField("String", "GITHUB_REPO", "\"tylerc456/koala-macro-bar\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -72,6 +88,7 @@ android {
     }
 
     buildFeatures {
+        buildConfig = true
         viewBinding = false
     }
 }
