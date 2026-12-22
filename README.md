@@ -8,7 +8,7 @@ A minimal Android 14+ (API 34+, no root) Kotlin app that renders a compact alway
 
 1. **Floating Overlay Service (`SYSTEM_ALERT_WINDOW`)**
    - Compact vertical pill (`FloatingOverlayService`) running as an Android 14+ `specialUse` foreground service.
-   - Drag handle (`≡`) with screen-bound clamping, accessibility status indicator dot, dynamic macro buttons loaded from `macros.json`, **ASK** (one-tap voice instruction + Explore), **EXPLORE** trigger, instant red **STOP** button (kills macros and Explore sessions immediately), **CAL** shortcut, and **Minimize** (`—`) toggle that collapses into a draggable `K` bubble.
+   - Drag handle (`≡`) with screen-bound clamping, accessibility status indicator dot, dynamic macro buttons loaded from `macros.json`, **ASK** (starts Explore Mode, opens the Muse chat app, and taps its composer microphone), **EXPLORE** trigger, instant red **STOP** button (kills macros and Explore sessions immediately), **CAL** shortcut, and **Minimize** (`—`) toggle that collapses into a draggable `K` bubble.
 2. **Accessibility Gesture & Screenshot Runner (`MacroAccessibilityService`)**
    - Runs ordered tap sequences via `AccessibilityService.dispatchGesture()` with per-step `delay_ms` (and optional `tap_duration_ms`), plus `long_press`, `swipe`, `GLOBAL_ACTION_BACK`, and global system actions (`home`, `recents`, `notifications`, `quick_settings`) for Explore Mode.
    - Captures native-resolution PNG screenshots via `AccessibilityService.takeScreenshot()` (Android 11+, no `MediaProjection`) when Explore Mode is active.
@@ -18,14 +18,14 @@ A minimal Android 14+ (API 34+, no root) Kotlin app that renders a compact alway
    - Fullscreen edge-to-edge coordinate capture layer (`event.rawX`, `event.rawY` aligned 1:1 with `dispatchGesture`).
    - Cycle through named targets (`edit_btn`, `tools_btn`, `auto_chop_btn`, `slices_4`, `color_blue`, `loop_toggle`), add new named targets (`+`), and toggle **Navigate App (Passthrough)** vs **Arm Tap Capture** so you can open nested app submenus between captures.
    - Every captured tap is saved atomically to `macros.json`.
-4. **Explore Mode (Google Drive Agent Bridge) & "ASK MARK" Voice Flow**
+4. **Explore Mode (Google Drive Agent Bridge) & One-Tap "ASK" (Muse Mic) Flow**
    - Lets an external agent (such as Mark) autonomously explore or drive another app (e.g., Koala Sampler) via a shared Google Drive folder (`Agent Bridge/explore/<YYYY-MM-DD-HHMM>/`).
-   - One-tap **ASK** button on the floating bar captures a spoken instruction via Android `SpeechRecognizer` over the active app, uploads `instruction.txt` + `step-001.json` (`instruction` field), and starts driving immediately.
-   - **Zero on-device vision APIs or API keys** — the phone only captures screenshots (plus optional voice transcript via Android speech recognition), uploads them, polls for JSON action instructions, and executes gestures.
+   - One-tap **ASK** button on the floating bar starts an Explore session, brings the **Muse** chat app to the foreground, and taps Muse's composer microphone button so you can speak your instruction (starting with `"Explore mode"`) and tap Send yourself in Muse — no `RECORD_AUDIO` permission, no on-device `SpeechRecognizer`, and no `instruction.txt`.
+   - **Zero on-device vision APIs or API keys** — the phone only captures screenshots, uploads them, polls for JSON action instructions, and executes gestures.
    - Runs as a dedicated foreground service (`ExploreForegroundService`) with a WakeLock + `FLAG_KEEP_SCREEN_ON` overlay banner (`"Exploring - step N - tap STOP to end"`), retry/backoff on transient Drive/network errors, hard safety caps, and an auditable local + Drive `explore-log.json`.
-5. **Pre-populated `4-Slice Blue Loop` Macro**
+5. **Pre-populated `4-Slice Blue` Macro & Editable `ask_muse` Settings**
    - Seeded from `app/src/main/assets/macros.json` into app internal storage (`filesDir/macros.json`) on first launch.
-   - Editable directly in the app's built-in `macros.json` editor or via Calibration Mode.
+   - Editable directly in the app's built-in `macros.json` editor or via Calibration Mode (including `ask_muse` normalized coordinates and settle delays).
 
 ---
 
@@ -46,9 +46,8 @@ koala-macro-bar/
 │       │   │   │   ├── MacroModels.kt
 │       │   │   │   └── MacroRepository.kt
 │       │   │   ├── explore/
-│       │   │   │   ├── AskVoiceActivity.kt
-│       │   │   │   ├── AskVoiceCoordinator.kt
-│       │   │   │   ├── AskVoiceOverlayController.kt
+│       │   │   │   ├── AndroidAskMuseGateway.kt
+│       │   │   │   ├── AskMuseSequenceRunner.kt
 │       │   │   │   ├── DriveAuthManager.kt
 │       │   │   │   ├── DriveBridgeClient.kt
 │       │   │   │   ├── ExploreBannerController.kt
@@ -75,6 +74,8 @@ koala-macro-bar/
 │       └── test/java/com/koalamacrobar/
 │           ├── data/MacroJsonCodecTest.kt
 │           └── explore/
+│               ├── AskMuseSequenceRunnerTest.kt
+│               ├── DriveBridgeClientTest.kt
 │               ├── ExploreJsonCodecTest.kt
 │               └── ExploreSessionRunnerTest.kt
 ├── build.gradle.kts
@@ -180,24 +181,26 @@ The app contains **no vision models, no LLM calls, and no API keys**. It acts pu
 ### How to Start & Stop an Explore Session
 1. Open the target app (e.g., **Koala Sampler**) and load a **test project**.
 2. Start Explore Mode from:
-   - The **ASK** button on the floating macro bar to speak a voice instruction and immediately start driving (see **ASK MARK (Voice Instruction Flow)** below),
-   - The **EXPLORE** button on the floating macro bar for a standard session with no voice prompt, OR
+   - The **ASK** button on the floating macro bar to start Explore Mode, bring **Muse** to the foreground, and open Muse's composer microphone (see **ASK (Explore + Muse Microphone Flow)** below),
+   - The **EXPLORE** button on the floating macro bar for a standard session without switching apps, OR
    - The **Start Explore Mode** button on the main dashboard (confirm the test-project safety prompt and switch to the target app).
 3. While active, a persistent top overlay banner displays:
    `Exploring - step N - tap STOP to end`
-4. **Instant Kill Switch:** Tap **STOP** on the persistent banner, **STOP** on the floating macro bar, **STOP Explore** in the ongoing notification, or **Stop Explore Mode** in the dashboard to end the session immediately (including interrupting voice capture or a running `batch` between steps).
+4. **Instant Kill Switch:** Tap **STOP** on the persistent banner, **STOP** on the floating macro bar, **STOP Explore** in the ongoing notification, or **Stop Explore Mode** in the dashboard to end the session immediately (including interrupting the Muse launch sequence or a running `batch` between steps).
 
-### ASK MARK (Voice Instruction Flow)
-Tapping **ASK** on the floating macro bar lets you give the external agent (Mark) a spoken goal in one tap without switching apps or typing:
-1. **Starts Explore immediately:** The Explore foreground service, WakeLock, persistent top banner, and **STOP** kill switch activate right away, keeping both the Explore banner and floating macro bar visible over the foreground app.
-2. **Transparent trampoline & `SpeechRecognizer`:** Because Android 14+ restricts background services from requesting runtime permissions or initiating while-in-use microphone access, the app launches a transparent, no-animation trampoline Activity (`AskVoiceActivity`, `taskAffinity=""`, `excludeFromRecents="true"`). It checks/requests `RECORD_AUDIO`, runs Android's `SpeechRecognizer` (`ACTION_RECOGNIZE_SPEECH`, `LANGUAGE_MODEL_FREE_FORM`, `EXTRA_PARTIAL_RESULTS = true`), and finishes immediately when capture completes — returning focus directly to the underlying app without pulling `MainActivity` forward.
-3. **Live transcript overlay card:** While listening, a small translucent card appears beneath the Explore banner displaying live partial transcripts plus **Cancel** and **Done** buttons. Recognition finishes when you tap **Done**, when Android emits a final result, or after a silence timeout.
-4. **Uploads instruction + screenshot:** Once the voice card dismisses, the app uploads `instruction.txt` (UTF-8 plain text) to the session folder before `step-001.png` / `step-001.json`, includes `"instruction"` in `step-001.json`, and logs the instruction in `explore-log.json`.
-5. **Fallback behavior (never crashes or hangs):**
-   - **Cancel / Back:** Still starts the Explore session with no `instruction.txt` (so the agent observes and waits) and displays the toast `"Explore started without instruction"`.
-   - **Permission denied / recognition unavailable / recognition errors (`ERROR_NO_MATCH`, `ERROR_SPEECH_TIMEOUT`, network, busy, audio, server):** Shows an explanatory toast and falls back to starting the Explore session without an instruction.
-   - **Existing `EXPLORE` button:** Completely unchanged — starts an Explore session directly without voice capture or `instruction.txt`.
-6. **`RECORD_AUDIO` permission rationale:** Declared in `AndroidManifest.xml` (alongside `<queries>` for `android.speech.RecognitionService` for Android 11+ package visibility) and requested at runtime only when you tap **ASK**. Audio is streamed solely to Android's system `SpeechRecognizer` for on-the-fly speech-to-text; no audio is recorded in the background, saved to disk, or uploaded to Google Drive.
+### ASK (Explore + Muse Microphone Flow)
+Tapping **ASK** on the floating macro bar runs a fixed internal sequence so you can dictate your Explore Mode request directly inside the **Muse** chat app:
+1. **Starts Explore Mode immediately:** Activates `ExploreForegroundService`, WakeLock, persistent top banner, **STOP** kill switch, hard safety caps, and Drive folder setup (`Agent Bridge/explore/<YYYY-MM-DD-HHMM>/`).
+2. **Brings Muse to the foreground:**
+   - First resolves a launcher intent for an app labeled `"Muse"` (or uses an optional explicit `ask_muse.package_name` override from `macros.json`) and launches it directly.
+   - If Muse cannot be resolved or launched by package name, falls back via the existing `AccessibilityService`: dispatches `GLOBAL_ACTION_HOME`, waits `1200ms`, and taps normalized `(0.314, 0.72)` (the Muse icon on the home screen).
+3. **Waits for Muse to settle & taps the microphone:** Waits `1500ms` for Muse to settle, then dispatches an accessibility tap on the Muse chat composer microphone at normalized `(0.895, 0.878)` (assuming the soft keyboard is closed).
+4. **Hands control to you:** Stops the internal sequence there — speak your instruction (starting with `"Explore mode"`) and tap Send in Muse yourself. The Explore session stays active, captures `step-001.png` / `step-001.json`, and polls Drive for agent actions as usual.
+5. **Non-consuming & resilient:**
+   - The Muse launch and mic tap are a fixed internal sequence — they do **not** consume Explore steps, do **not** wait for action files, and do **not** upload `instruction.txt`.
+   - If bringing Muse to the foreground or tapping the mic fails, the app displays a toast explaining what failed and **still keeps the Explore session running**.
+   - **Editable coordinates & timings:** Normalized `home_icon` `(0.314, 0.72)`, `mic_button` `(0.895, 0.878)`, `app_label`, optional `package_name`, and settle delays (`home_settle_delay_ms`, `app_settle_delay_ms`) are editable under `"ask_muse"` in `macros.json` (see `macros.json` Format below).
+   - **Soft keyboard note:** Because `MacroAccessibilityService` keeps `android:canRetrieveWindowContent="false"` and Android hides another app's IME `WindowInsets` from non-focusable overlay windows, the app does not guess with a blind Back action; if Muse reopens with the keyboard already open, dismiss the keyboard or tap the raised mic manually.
 
 ### Drive File Protocol
 
@@ -207,9 +210,8 @@ Each session creates a unique subfolder inside your `"Agent Bridge"` folder so r
 Agent Bridge/
 └── explore/
     └── <YYYY-MM-DD-HHMM>/          (appends -02, -03, ... if started within the same minute)
-        ├── instruction.txt          Optional UTF-8 voice transcript (ASK flow; uploaded before step-001)
         ├── step-001.png             Native-resolution PNG screenshot (uploaded first)
-        ├── step-001.json            Step metadata (uploaded after PNG is ready; includes "instruction" if present)
+        ├── step-001.json            Step metadata (uploaded after PNG is ready)
         ├── step-001-action.json     Written by the external agent (polled every 10s)
         ├── step-002.png
         ├── step-002.json
@@ -218,26 +220,21 @@ Agent Bridge/
         └── explore-log.json         Uploaded at session end (also written locally after every step)
 ```
 
-#### App -> Agent: `instruction.txt` *(optional, ASK flow only)*
-When started via **ASK** with a recognized transcript, uploaded as `text/plain; charset=utf-8` to the session folder **before** `step-001.png` and `step-001.json` so the agent can read the user's goal immediately when `step-001.json` appears. Omitted when started via **EXPLORE** or when voice capture was cancelled/unavailable.
-
 #### App -> Agent: `step-NNN.json`
 Uploaded immediately after `step-NNN.png`:
 ```json
 {
   "step": 1,
   "screen_w": 1080,
-  "screen_h": 2400,
+  "screen_h": 2340,
   "last_action": "start",
-  "timestamp": "2026-12-22T05:30:00Z",
-  "instruction": "Chop pad 1 into 4 blue slices"
+  "timestamp": "2026-12-22T05:30:00Z"
 }
 ```
 - `step`: 1-based step counter (`NNN` is 3-digit zero-padded in filenames, e.g., `step-001.png`, `step-001.json`).
 - `screen_w`, `screen_h`: native pixel dimensions of the captured screenshot.
 - `last_action`: `"start"` on step 1, then `"tap <element>"`, `"long_press <element>"`, `"swipe <element>"`, `"back"`, `"global <global_action>"`, or `"batch <element>"` (appending `"(interrupted at <index>)"` if a batch stopped early) on subsequent steps.
 - `timestamp`: ISO-8601 UTC timestamp.
-- `instruction` *(optional, step 1 only)*: included on `step-001.json` when a voice transcript was captured via **ASK**; omitted otherwise and on subsequent steps.
 
 #### Agent -> App: `step-NNN-action.json`
 Polled every **10 seconds**. Supported `action` values are `"tap"`, `"long_press"`, `"swipe"`, `"back"`, `"global"`, `"batch"`, `"done"`, and `"stop"`:
@@ -318,7 +315,7 @@ Batch (execute a known multi-step sequence, then upload one verification screens
 ```
 
 #### Audit Log: `explore-log.json`
-Written atomically after every step to `/data/data/com.koalamacrobar/files/explore-log.json` and uploaded to `explore/<YYYY-MM-DD-HHMM>/explore-log.json` when the session ends — recording the session-level `instruction` (the spoken transcript string, or `null` if started without an instruction), every step (`step`, `action`, `element`, `reason`, `x`, `y`, `x1`, `y1`, `x2`, `y2`, `duration_ms`, `global_action`, `screen_w`, `screen_h`, `timestamp`, `status`), and the end reason even if Drive fails midway. For `"batch"` steps, the log entry also includes `sub_actions` (the ordered list of executed sub-actions with their 0-based `index`, parameters, `delay_after_ms`, `timestamp`, and `status`), `interrupted` (`true`/`false`), and `interrupted_at_index` when interrupted.
+Written atomically after every step to `/data/data/com.koalamacrobar/files/explore-log.json` and uploaded to `explore/<YYYY-MM-DD-HHMM>/explore-log.json` when the session ends — recording every step (`step`, `action`, `element`, `reason`, `x`, `y`, `x1`, `y1`, `x2`, `y2`, `duration_ms`, `global_action`, `screen_w`, `screen_h`, `timestamp`, `status`), and the end reason even if Drive fails midway. For `"batch"` steps, the log entry also includes `sub_actions` (the ordered list of executed sub-actions with their 0-based `index`, parameters, `delay_after_ms`, `timestamp`, and `status`), `interrupted` (`true`/`false`), and `interrupted_at_index` when interrupted.
 
 ### Safety Caps & Reliability
 - **Maximum steps:** `200` steps per session (each `batch` counts as 1 step).
@@ -337,7 +334,7 @@ Written atomically after every step to `/data/data/com.koalamacrobar/files/explo
 3. Use `◀` / `▶` on the top HUD to pick a target (starts with `edit_btn`, `tools_btn`, `auto_chop_btn`, `slices_4`, `color_blue`, `loop_toggle`), or tap **`+`** to add a custom target name.
 4. When the HUD button is blue (**Armed**), tap directly on the target button on screen. Coordinates `(x, y)` are captured and written immediately to `macros.json`.
 5. To open a submenu inside Koala Sampler before capturing the next button (for example, opening **Edit -> Tools -> Auto-Chop**), tap **Navigate App (Passthrough)**, tap normally in Koala Sampler, then tap **Arm Tap Capture** and capture the button.
-6. Tap **Done** to return to the floating pill, then tap **4S Blue** to run the **4-Slice Blue Loop** macro!
+6. Tap **Done** to return to the floating pill, then tap **4S Blue** to run the **4-Slice Blue** macro!
 
 ### `macros.json` Format
 
@@ -345,32 +342,44 @@ Located on-device at `/data/data/com.koalamacrobar/files/macros.json`:
 
 ```json
 {
+  "ask_muse": {
+    "app_label": "Muse",
+    "home_icon": { "x": 0.314, "y": 0.72 },
+    "mic_button": { "x": 0.895, "y": 0.878 },
+    "home_settle_delay_ms": 1200,
+    "app_settle_delay_ms": 1500
+  },
   "targets": {
-    "edit_btn": { "x": 180, "y": 2100 },
-    "tools_btn": { "x": 900, "y": 2100 },
-    "auto_chop_btn": { "x": 540, "y": 1460 },
-    "slices_4": { "x": 360, "y": 1220 },
-    "color_blue": { "x": 720, "y": 1640 },
-    "loop_toggle": { "x": 540, "y": 1920 }
+    "edit_btn": { "x": 918, "y": 994 },
+    "waveform_menu_btn": { "x": 920, "y": 281 },
+    "auto_chop_menu_item": { "x": 846, "y": 870 },
+    "autochop_equal_tab": { "x": 531, "y": 817 },
+    "chops_slider_4": { "x": 238, "y": 931 },
+    "autochop_chop_btn": { "x": 683, "y": 1622 },
+    "color_menu_item": { "x": 846, "y": 466 },
+    "color_blue": { "x": 540, "y": 980 },
+    "loop_toggle": { "x": 702, "y": 854 }
   },
   "macros": [
     {
-      "id": "4_slice_blue_loop",
-      "name": "4-Slice Blue Loop",
+      "id": "4_slice_blue",
+      "name": "4-Slice Blue",
       "short_label": "4S Blue",
       "steps": [
-        { "target": "edit_btn", "delay_ms": 350 },
-        { "target": "tools_btn", "delay_ms": 300 },
-        { "target": "auto_chop_btn", "delay_ms": 350 },
-        { "target": "slices_4", "delay_ms": 300 },
-        { "target": "color_blue", "delay_ms": 250 },
-        { "target": "loop_toggle", "delay_ms": 150 }
+        { "target": "edit_btn", "delay_ms": 500 },
+        { "target": "waveform_menu_btn", "delay_ms": 500 }
       ]
     }
   ]
 }
 ```
 
+- `ask_muse` *(optional)*: editable settings for the **ASK** button sequence:
+  - `app_label` *(default `"Muse"`)*: launcher label matched when resolving the Muse app package at runtime.
+  - `package_name` *(optional)*: explicit Android package name override to launch directly instead of matching by label.
+  - `home_icon` *(normalized `[0.0, 1.0]`, default `{ "x": 0.314, "y": 0.72 }`)*: fallback home-screen icon tap coordinates if Muse cannot be launched by package name.
+  - `mic_button` *(normalized `[0.0, 1.0]`, default `{ "x": 0.895, "y": 0.878 }`)*: Muse chat composer microphone coordinates (assuming the soft keyboard is closed).
+  - `home_settle_delay_ms` *(default `1200`)* and `app_settle_delay_ms` *(default `1500`)*: wait durations in milliseconds.
 - `delay_ms`: milliseconds to wait after each tap before executing the next step.
 - `tap_duration_ms` *(optional, default `50`)*: hold duration of the tap gesture in milliseconds.
 - `x` / `y` *(optional on a step)*: inline pixel coordinates that override a named `target`.

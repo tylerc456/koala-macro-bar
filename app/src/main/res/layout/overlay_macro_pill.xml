@@ -66,14 +66,14 @@
                 android:orientation="vertical" />
         </ScrollView>
 
-        <!-- Ask Mark (Voice Instruction + Explore) Button -->
+        <!-- Ask via Muse (Start Explore + Open Muse Mic) Button -->
         <Button
             android:id="@+id/btnPillAsk"
             android:layout_width="match_parent"
             android:layout_height="30dp"
             android:layout_marginTop="6dp"
             android:background="@drawable/bg_ask_btn"
-            android:contentDescription="Ask Mark with voice instruction"
+            android:contentDescription="Start Explore Mode and open Muse microphone"
             android:minHeight="0dp"
             android:minWidth="0dp"
             android:padding="0dp"

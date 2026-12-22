@@ -17,13 +17,17 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.koalamacrobar.MainActivity
 import com.koalamacrobar.R
+import com.koalamacrobar.data.MacroRepository
 import com.koalamacrobar.service.MacroExecutionBridge
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
@@ -60,11 +64,11 @@ class ExploreForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START_ASK_EXPLORE -> {
-                startExploreSession(captureVoiceInstruction = true)
+                startExploreSession(openMuseOnStart = true)
                 return START_NOT_STICKY
             }
             ACTION_START_EXPLORE -> {
-                startExploreSession(captureVoiceInstruction = false)
+                startExploreSession(openMuseOnStart = false)
                 return START_NOT_STICKY
             }
             else -> return START_NOT_STICKY
@@ -74,7 +78,7 @@ class ExploreForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        AskVoiceCoordinator.abortCapture()
+        ExploreSessionManager.setAskLaunching(false)
         sessionJob?.cancel()
         sessionJob = null
         bannerController?.dismiss()
@@ -94,9 +98,9 @@ class ExploreForegroundService : Service() {
         super.onDestroy()
     }
 
-    private fun startExploreSession(captureVoiceInstruction: Boolean) {
-        val initialDetail = if (captureVoiceInstruction) {
-            "Listening for voice instruction..."
+    private fun startExploreSession(openMuseOnStart: Boolean) {
+        val initialDetail = if (openMuseOnStart) {
+            "Starting Explore & opening Muse..."
         } else {
             "Starting Explore session..."
         }
@@ -142,34 +146,22 @@ class ExploreForegroundService : Service() {
         bannerController = banner
         banner.show(
             step = 0,
-            subtitle = if (captureVoiceInstruction) {
-                "Listening for voice instruction..."
+            subtitle = if (openMuseOnStart) {
+                "Opening Muse..."
             } else {
                 "Preparing Drive folders..."
             }
         )
 
-        val voiceDeferred = if (captureVoiceInstruction) {
+        if (openMuseOnStart) {
+            ExploreSessionManager.setAskLaunching(true)
             ExploreSessionManager.updateState(
                 ExploreState.Running(
                     sessionId = "ask",
                     step = 0,
-                    phase = "Listening for voice instruction..."
+                    phase = "Opening Muse..."
                 )
             )
-            val deferred = AskVoiceCoordinator.beginCapture()
-            runCatching {
-                AskVoiceActivity.launch(this)
-            }.onFailure {
-                AskVoiceCoordinator.completeCapture(
-                    AskVoiceOutcome.Fallback(
-                        "Unable to launch speech recognition — starting Explore without instruction"
-                    )
-                )
-            }
-            deferred
-        } else {
-            null
         }
 
         val driveClient = GoogleDriveBridgeClient(tokenProvider = authManager)
@@ -182,101 +174,71 @@ class ExploreForegroundService : Service() {
             tempDir = tempDir
         )
 
-        sessionJob = serviceScope.launch(Dispatchers.Default) {
-            var instruction: String? = null
-            if (voiceDeferred != null) {
-                val outcome = try {
-                    kotlinx.coroutines.withTimeoutOrNull(VOICE_CAPTURE_SAFETY_TIMEOUT_MS) {
-                        voiceDeferred.await()
-                    } ?: run {
-                        AskVoiceCoordinator.abortCapture()
-                        AskVoiceOutcome.Fallback(
-                            "Voice capture timed out — starting Explore without instruction"
-                        )
-                    }
-                } catch (_: kotlinx.coroutines.CancellationException) {
-                    AskVoiceCoordinator.abortCapture()
-                    kotlinx.coroutines.withContext(
-                        kotlinx.coroutines.NonCancellable + Dispatchers.Main.immediate
-                    ) {
-                        ExploreSessionManager.updateState(
-                            ExploreState.Ended(
-                                sessionId = null,
-                                totalSteps = 0,
-                                reason = "Stopped by user",
-                                isError = false
-                            )
-                        )
-                        cleanupAndStopSelf()
-                    }
-                    return@launch
-                }
-
-                when (outcome) {
-                    is AskVoiceOutcome.SessionStopped -> {
-                        kotlinx.coroutines.withContext(
-                            kotlinx.coroutines.NonCancellable + Dispatchers.Main.immediate
-                        ) {
-                            ExploreSessionManager.updateState(
-                                ExploreState.Ended(
-                                    sessionId = null,
-                                    totalSteps = 0,
-                                    reason = "Stopped by user",
-                                    isError = false
-                                )
-                            )
-                            cleanupAndStopSelf()
-                        }
-                        return@launch
-                    }
-                    is AskVoiceOutcome.Transcript -> {
-                        instruction = outcome.text
-                    }
-                    is AskVoiceOutcome.Cancelled -> {
-                        kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
-                            Toast.makeText(
-                                this@ExploreForegroundService,
-                                outcome.toastMessage,
-                                Toast.LENGTH_SHORT
-                            ).show()
+        val beforeFirstStep: (suspend () -> Unit)? = if (openMuseOnStart) {
+            {
+                try {
+                    val askConfig = MacroRepository.getInstance(this@ExploreForegroundService)
+                        .currentConfig
+                        .askMuse
+                    val gateway = AndroidAskMuseGateway(
+                        context = this@ExploreForegroundService,
+                        windowManager = windowManager
+                    )
+                    val museRunner = AskMuseSequenceRunner(gateway = gateway)
+                    val outcome = museRunner.run(askConfig) { phase ->
+                        serviceScope.launch(Dispatchers.Main.immediate) {
+                            bannerController?.update(step = 0, subtitle = phase)
+                            updateNotification(step = 0, detail = phase)
                         }
                     }
-                    is AskVoiceOutcome.Fallback -> {
-                        kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+                    if (outcome is AskMuseOutcome.Failure) {
+                        withContext(Dispatchers.Main.immediate) {
                             Toast.makeText(
                                 this@ExploreForegroundService,
-                                outcome.toastMessage,
+                                "Explore started, but Muse failed: ${outcome.message}",
                                 Toast.LENGTH_LONG
                             ).show()
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main.immediate) {
+                        Toast.makeText(
+                            this@ExploreForegroundService,
+                            "Explore started, but Muse failed: ${e.message ?: e.javaClass.simpleName}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                } finally {
+                    ExploreSessionManager.setAskLaunching(false)
                 }
-
-                // Allow the transparent trampoline Activity and voice card to finish detaching
-                // before step-001.png is captured.
-                kotlinx.coroutines.delay(POST_VOICE_SETTLE_DELAY_MS)
             }
+        } else {
+            null
+        }
 
+        sessionJob = serviceScope.launch(Dispatchers.Default) {
             val runConfig = ExploreRunConfig(
                 bridgeFolderId = bridgeFolderId,
                 maxSteps = ExploreConstants.MAX_STEPS,
                 maxTotalActions = ExploreConstants.MAX_TOTAL_ACTIONS,
                 maxDurationMs = ExploreConstants.MAX_DURATION_MS,
                 pollIntervalMs = ExploreConstants.POLL_INTERVAL_MS,
-                pollTimeoutMs = ExploreConstants.POLL_TIMEOUT_MS,
-                instruction = instruction
+                pollTimeoutMs = ExploreConstants.POLL_TIMEOUT_MS
             )
 
-            val result = runner.run(runConfig) { state ->
+            val result = runner.run(
+                config = runConfig,
+                beforeFirstStep = beforeFirstStep
+            ) { state ->
                 ExploreSessionManager.updateState(state)
                 serviceScope.launch(Dispatchers.Main.immediate) {
                     renderState(state)
                 }
             }
 
-            kotlinx.coroutines.withContext(
-                kotlinx.coroutines.NonCancellable + Dispatchers.Main.immediate
-            ) {
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
                 val uploadNote = if (result.logUploaded) "log uploaded" else "log saved locally"
                 val summary = buildString {
                     if (result.sessionId != null) {
@@ -303,7 +265,7 @@ class ExploreForegroundService : Service() {
         bannerController?.dismiss()
         bannerController = null
 
-        AskVoiceCoordinator.abortCapture()
+        ExploreSessionManager.setAskLaunching(false)
 
         val job = sessionJob
         if (job != null && job.isActive) {
@@ -445,8 +407,6 @@ class ExploreForegroundService : Service() {
         private const val CHANNEL_ID = "koala_macro_bar_explore"
         private const val NOTIFICATION_ID = 1043
         private const val WAKE_LOCK_TAG = "KoalaMacroBar:ExploreWakeLock"
-        private const val VOICE_CAPTURE_SAFETY_TIMEOUT_MS = 90_000L
-        private const val POST_VOICE_SETTLE_DELAY_MS = 200L
 
         fun start(context: Context) {
             val intent = Intent(context, ExploreForegroundService::class.java)

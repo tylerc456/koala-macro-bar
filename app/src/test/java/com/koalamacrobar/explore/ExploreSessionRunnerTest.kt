@@ -643,107 +643,69 @@ class ExploreSessionRunnerTest {
     }
 
     @Test
-    fun uploadsInstructionTxtBeforeStepOneAndLogsInstruction() = runTest {
+    fun beforeFirstStepRunsBeforeStepOneWithoutConsumingStepsOrUploadingInstructionTxt() = runTest {
         var fakeClockMs = 1_700_000_000_000L
-        val fakeDevice = FakeExploreDevice(width = 1000, height = 2000)
+        val events = mutableListOf<String>()
+        val fakeDevice = FakeExploreDevice(
+            width = 1080,
+            height = 2340,
+            onCapture = { events.add("capture_screenshot") }
+        )
         val fakeDrive = FakeExploreDrive(
             scriptedActions = mapOf(
-                "step-001-action.json" to """{"action":"back","delay_after_ms":100}""",
-                "step-002-action.json" to """{"action":"done","reason":"completed voice request"}"""
+                "step-001-action.json" to """{"action":"done","reason":"handled ask flow"}"""
             )
         )
-        val logStore = ExploreLogStore(tempFolder.newFolder("logs_instruction"))
+        val logStore = ExploreLogStore(tempFolder.newFolder("logs_ask_hook"))
         val runner = ExploreSessionRunner(
             device = fakeDevice,
             drive = fakeDrive,
             logStore = logStore,
-            tempDir = tempFolder.newFolder("cache_instruction"),
+            tempDir = tempFolder.newFolder("cache_ask_hook"),
             nowMs = { fakeClockMs },
             sessionFolderNameFormatter = { "2026-12-22-1300" },
             sleepFn = { ms -> fakeClockMs += ms }
         )
 
         val result = runner.run(
-            config = ExploreRunConfig(
-                bridgeFolderId = "bridge_root",
-                instruction = "  Chop pad 1 into four slices  "
-            ),
+            config = ExploreRunConfig(bridgeFolderId = "bridge_root"),
+            beforeFirstStep = {
+                events.add("open_muse_and_tap_mic")
+            },
             onState = {}
         )
 
         assertFalse(result.isError)
         assertTrue(result.logUploaded)
+        assertEquals(1, result.totalSteps)
+        assertEquals(0, result.totalExecutedActions)
+        assertEquals(listOf("open_muse_and_tap_mic", "capture_screenshot"), events)
+
+        // No instruction.txt is uploaded; step-001 starts normally.
+        assertFalse(fakeDrive.uploadedTexts.containsKey("instruction.txt"))
         assertEquals(
-            listOf(
-                "instruction.txt",
-                "step-001.png",
-                "step-001.json",
-                "step-002.png",
-                "step-002.json",
-                "explore-log.json"
-            ),
+            listOf("step-001.png", "step-001.json", "explore-log.json"),
             fakeDrive.uploadOrder
         )
-        assertEquals("Chop pad 1 into four slices", fakeDrive.uploadedTexts["instruction.txt"])
-        assertEquals("text/plain; charset=utf-8", fakeDrive.uploadedMimeTypes["instruction.txt"])
-
         val step1Json = JSONObject(fakeDrive.uploadedTexts["step-001.json"]!!)
-        assertEquals("Chop pad 1 into four slices", step1Json.getString("instruction"))
-
-        val step2Json = JSONObject(fakeDrive.uploadedTexts["step-002.json"]!!)
-        assertFalse(step2Json.has("instruction"))
+        assertEquals("start", step1Json.getString("last_action"))
+        assertFalse(step1Json.has("instruction"))
 
         val uploadedLog = JSONObject(fakeDrive.uploadedTexts["explore-log.json"]!!)
-        assertEquals("Chop pad 1 into four slices", uploadedLog.getString("instruction"))
-    }
-
-    @Test
-    fun omitsInstructionTxtWhenAbsentAndLogsNullInstruction() = runTest {
-        var fakeClockMs = 1_700_000_000_000L
-        val fakeDevice = FakeExploreDevice(width = 1000, height = 2000)
-        val fakeDrive = FakeExploreDrive(
-            scriptedActions = mapOf(
-                "step-001-action.json" to """{"action":"done","reason":"no instruction session"}"""
-            )
-        )
-        val logStore = ExploreLogStore(tempFolder.newFolder("logs_no_instruction"))
-        val runner = ExploreSessionRunner(
-            device = fakeDevice,
-            drive = fakeDrive,
-            logStore = logStore,
-            tempDir = tempFolder.newFolder("cache_no_instruction"),
-            nowMs = { fakeClockMs },
-            sessionFolderNameFormatter = { "2026-12-22-1400" },
-            sleepFn = { ms -> fakeClockMs += ms }
-        )
-
-        val result = runner.run(
-            config = ExploreRunConfig(
-                bridgeFolderId = "bridge_root",
-                instruction = null
-            ),
-            onState = {}
-        )
-
-        assertFalse(result.isError)
-        assertTrue(result.logUploaded)
-        assertFalse(fakeDrive.uploadedTexts.containsKey("instruction.txt"))
-        assertFalse(JSONObject(fakeDrive.uploadedTexts["step-001.json"]!!).has("instruction"))
-
-        val uploadedLog = JSONObject(fakeDrive.uploadedTexts["explore-log.json"]!!)
-        assertTrue(uploadedLog.has("instruction"))
-        assertTrue(uploadedLog.isNull("instruction"))
+        assertFalse(uploadedLog.has("instruction"))
     }
 
     private class FakeExploreDevice(
         private val width: Int,
         private val height: Int,
         private val failSwipe: Boolean = false,
-        private val failGlobalAction: Boolean = false
+        private val failGlobalAction: Boolean = false,
+        private val onCapture: () -> Unit = {}
     ) : ExploreDeviceController {
         val executedActions = mutableListOf<String>()
 
         override suspend fun captureScreenshot(outputFile: File): Result<CapturedScreenshot> {
+            onCapture()
             outputFile.parentFile?.mkdirs()
             outputFile.writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47))
             return Result.success(CapturedScreenshot(outputFile, width, height))

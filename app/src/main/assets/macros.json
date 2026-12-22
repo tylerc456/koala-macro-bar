@@ -1,4 +1,11 @@
 {
+  "ask_muse": {
+    "app_label": "Muse",
+    "home_icon": { "x": 0.314, "y": 0.72 },
+    "mic_button": { "x": 0.895, "y": 0.878 },
+    "home_settle_delay_ms": 1200,
+    "app_settle_delay_ms": 1500
+  },
   "targets": {
     "edit_btn": { "x": 918, "y": 994 },
     "waveform_menu_btn": { "x": 920, "y": 281 },

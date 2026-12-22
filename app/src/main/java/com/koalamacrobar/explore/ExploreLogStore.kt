@@ -14,21 +14,18 @@ class ExploreLogStore(private val storageDir: File) {
     private var startedAt: String = ""
     private var endedAt: String? = null
     private var endReason: String? = null
-    private var instruction: String? = null
 
     val logFile: File
         get() = File(storageDir, ExploreConstants.EXPLORE_LOG_FILE_NAME)
 
     fun startSession(
         sessionId: String,
-        startedAtIso: String,
-        instruction: String? = null
+        startedAtIso: String
     ) = synchronized(lock) {
         this.sessionId = sessionId
         this.startedAt = startedAtIso
         this.endedAt = null
         this.endReason = null
-        this.instruction = instruction?.trim()?.takeIf { it.isNotEmpty() }
         entries.clear()
         flushLocked()
     }
@@ -50,7 +47,6 @@ class ExploreLogStore(private val storageDir: File) {
             startedAt = startedAt,
             endedAt = endedAt,
             endReason = endReason,
-            instruction = instruction,
             steps = entries.toList()
         )
     }
@@ -65,7 +61,6 @@ class ExploreLogStore(private val storageDir: File) {
                 startedAt = startedAt,
                 endedAt = endedAt,
                 endReason = endReason,
-                instruction = instruction,
                 steps = entries.toList()
             )
         )
