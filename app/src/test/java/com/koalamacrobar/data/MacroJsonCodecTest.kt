@@ -91,4 +91,61 @@ class MacroJsonCodecTest {
         assertTrue(result.isFailure)
         assertTrue(result.exceptionOrNull()?.message?.contains("missing_btn") == true)
     }
+
+    @Test
+    fun parseUsesDefaultAskMuseConfigWhenOmitted() {
+        val parsed = MacroJsonCodec.parse(defaultSampleJson)
+        assertEquals("Muse", parsed.askMuse.appLabel)
+        assertEquals(null, parsed.askMuse.packageName)
+        assertEquals(NormalizedPoint(0.314, 0.72), parsed.askMuse.homeIcon)
+        assertEquals(NormalizedPoint(0.895, 0.878), parsed.askMuse.micButton)
+        assertEquals(1200L, parsed.askMuse.homeSettleDelayMs)
+        assertEquals(1500L, parsed.askMuse.appSettleDelayMs)
+        assertEquals(600L, parsed.askMuse.keyboardDismissDelayMs)
+    }
+
+    @Test
+    fun parseAndSerializeRoundTripPreservesCustomAskMuseSettings() {
+        val json = """
+            {
+              "ask_muse": {
+                "app_label": "Muse Chat",
+                "package_name": "com.example.muse",
+                "home_icon": { "x": 0.25, "y": 0.65 },
+                "mic_button": { "x": 0.91, "y": 0.84 },
+                "home_settle_delay_ms": 900,
+                "app_settle_delay_ms": 1800,
+                "keyboard_dismiss_delay_ms": 450
+              },
+              "targets": {},
+              "macros": []
+            }
+        """.trimIndent()
+
+        val parsed = MacroJsonCodec.parse(json)
+        assertEquals("Muse Chat", parsed.askMuse.appLabel)
+        assertEquals("com.example.muse", parsed.askMuse.packageName)
+        assertEquals(NormalizedPoint(0.25, 0.65), parsed.askMuse.homeIcon)
+        assertEquals(NormalizedPoint(0.91, 0.84), parsed.askMuse.micButton)
+        assertEquals(900L, parsed.askMuse.homeSettleDelayMs)
+        assertEquals(1800L, parsed.askMuse.appSettleDelayMs)
+        assertEquals(450L, parsed.askMuse.keyboardDismissDelayMs)
+
+        val reparsed = MacroJsonCodec.parse(MacroJsonCodec.serialize(parsed))
+        assertEquals(parsed, reparsed)
+    }
+
+    @Test
+    fun parseRejectsOutOfRangeAskMuseCoordinates() {
+        val invalidPayloads = listOf(
+            """{"ask_muse":{"home_icon":{"x":1.2,"y":0.5}},"targets":{},"macros":[]}""",
+            """{"ask_muse":{"mic_button":{"x":0.5,"y":-0.1}},"targets":{},"macros":[]}""",
+            """{"ask_muse":{"mic_button":{"x":"0.5","y":0.5}},"targets":{},"macros":[]}"""
+        )
+        for (payload in invalidPayloads) {
+            org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+                MacroJsonCodec.parse(payload)
+            }
+        }
+    }
 }

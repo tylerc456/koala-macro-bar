@@ -30,7 +30,6 @@ import com.koalamacrobar.R
 import com.koalamacrobar.data.MacroConfig
 import com.koalamacrobar.data.MacroDefinition
 import com.koalamacrobar.data.MacroRepository
-import com.koalamacrobar.explore.AskVoiceCoordinator
 import com.koalamacrobar.explore.DriveAuthManager
 import com.koalamacrobar.explore.ExploreForegroundService
 import com.koalamacrobar.explore.ExplorePreferences
@@ -252,7 +251,7 @@ class FloatingOverlayService : Service() {
         }
 
         serviceScope.launch {
-            AskVoiceCoordinator.isListening.collectLatest {
+            ExploreSessionManager.isAskLaunching.collectLatest {
                 renderStatusControls(MacroExecutionBridge.runState.value, ExploreSessionManager.state.value)
             }
         }
@@ -391,19 +390,19 @@ class FloatingOverlayService : Service() {
         val explore = exploreButton
         val ask = askButton
 
-        val listening = AskVoiceCoordinator.isListening.value
+        val askLaunching = ExploreSessionManager.isAskLaunching.value
         val exploring = exploreState is ExploreState.Running
         ask?.setBackgroundResource(
-            if (listening) R.drawable.bg_ask_btn_running else R.drawable.bg_ask_btn
+            if (askLaunching) R.drawable.bg_ask_btn_running else R.drawable.bg_ask_btn
         )
         explore?.setBackgroundResource(
-            if (exploring && !listening) R.drawable.bg_explore_btn_running else R.drawable.bg_explore_btn
+            if (exploring && !askLaunching) R.drawable.bg_explore_btn_running else R.drawable.bg_explore_btn
         )
 
         if (exploring) {
             val runningExplore = exploreState as ExploreState.Running
             badge.visibility = View.VISIBLE
-            if (listening) {
+            if (askLaunching) {
                 badge.text = "ASK"
                 badge.setTextColor(0xFFA5B4FC.toInt())
             } else {

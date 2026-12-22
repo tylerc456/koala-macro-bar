@@ -16,13 +16,24 @@ object ExploreSessionManager {
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
+    private val _isAskLaunching = MutableStateFlow(false)
+    val isAskLaunching: StateFlow<Boolean> = _isAskLaunching.asStateFlow()
+
     internal fun updateState(newState: ExploreState) {
         _state.value = newState
         _isRunning.value = newState is ExploreState.Running
+        if (newState !is ExploreState.Running) {
+            _isAskLaunching.value = false
+        }
+    }
+
+    internal fun setAskLaunching(launching: Boolean) {
+        _isAskLaunching.value = launching
     }
 
     internal fun resetToIdle() {
         _state.value = ExploreState.Idle
         _isRunning.value = false
+        _isAskLaunching.value = false
     }
 }

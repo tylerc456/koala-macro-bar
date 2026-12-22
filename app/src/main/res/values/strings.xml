@@ -25,11 +25,4 @@
     <string name="cal_btn_arm">Arm Tap Capture</string>
 
     <string name="explore_safety_warning">Safety Warning: Run Explore Mode only in a test project of the target app — never on real work. Caps: 200 steps, 4h max, 30m poll timeout.</string>
-
-    <string name="ask_voice_title">Ask Mark</string>
-    <string name="ask_voice_status_listening">Listening… speak your instruction</string>
-    <string name="ask_voice_status_finalizing">Finalizing transcript…</string>
-    <string name="ask_voice_placeholder">Speak your instruction…</string>
-    <string name="ask_voice_cancel">Cancel</string>
-    <string name="ask_voice_done">Done</string>
 </resources>

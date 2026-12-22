@@ -4,9 +4,11 @@ import com.koalamacrobar.service.CapturedScreenshot
 import com.koalamacrobar.service.MacroExecutionBridge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -65,8 +67,7 @@ data class ExploreRunConfig(
     val maxDurationMs: Long = ExploreConstants.MAX_DURATION_MS,
     val pollIntervalMs: Long = ExploreConstants.POLL_INTERVAL_MS,
     val pollTimeoutMs: Long = ExploreConstants.POLL_TIMEOUT_MS,
-    val maxUploadRetryWindowMs: Long = 10L * 60L * 1000L,
-    val instruction: String? = null
+    val maxUploadRetryWindowMs: Long = 10L * 60L * 1000L
 )
 
 data class ExploreSessionResult(
@@ -101,6 +102,7 @@ class ExploreSessionRunner(
 
     suspend fun run(
         config: ExploreRunConfig,
+        beforeFirstStep: (suspend () -> Unit)? = null,
         onState: (ExploreState) -> Unit
     ): ExploreSessionResult {
         val sessionStartMs = nowMs()
@@ -127,85 +129,62 @@ class ExploreSessionRunner(
                 )
             )
 
-            val exploreFolder = runWithTransientRetry(
-                deadlineMs = deadlineMs,
-                maxWindowMs = config.maxUploadRetryWindowMs,
-                onRetry = { msg ->
-                    onState(
-                        ExploreState.Running(
-                            sessionId = baseSessionName,
-                            step = 0,
-                            phase = "Preparing Drive folders",
-                            detail = msg
-                        )
-                    )
+            val sessionFolder = coroutineScope {
+                val preStepJob = if (beforeFirstStep != null) {
+                    launch { beforeFirstStep() }
+                } else {
+                    null
                 }
-            ) {
-                drive.findOrCreateFolder(
-                    name = ExploreConstants.EXPLORE_SUBFOLDER_NAME,
-                    parentId = config.bridgeFolderId
-                )
-            }
 
-            val sessionFolder = runWithTransientRetry(
-                deadlineMs = deadlineMs,
-                maxWindowMs = config.maxUploadRetryWindowMs,
-                onRetry = { msg ->
-                    onState(
-                        ExploreState.Running(
-                            sessionId = baseSessionName,
-                            step = 0,
-                            phase = "Creating session folder",
-                            detail = msg
-                        )
-                    )
-                }
-            ) {
-                drive.createUniqueSessionFolder(
-                    exploreFolderId = exploreFolder.id,
-                    baseName = baseSessionName
-                )
-            }
-
-            val normalizedInstruction = config.instruction?.trim()?.takeIf { it.isNotEmpty() }
-
-            sessionFolderId = sessionFolder.id
-            sessionId = sessionFolder.name
-            logStore.startSession(
-                sessionId = sessionFolder.name,
-                startedAtIso = nowIso(),
-                instruction = normalizedInstruction
-            )
-
-            if (normalizedInstruction != null) {
-                onState(
-                    ExploreState.Running(
-                        sessionId = sessionFolder.name,
-                        step = 0,
-                        phase = "Uploading ${ExploreConstants.INSTRUCTION_FILE_NAME}"
-                    )
-                )
-                runWithTransientRetry(
+                val exploreFolder = runWithTransientRetry(
                     deadlineMs = deadlineMs,
                     maxWindowMs = config.maxUploadRetryWindowMs,
                     onRetry = { msg ->
                         onState(
                             ExploreState.Running(
-                                sessionId = sessionFolder.name,
+                                sessionId = baseSessionName,
                                 step = 0,
-                                phase = "Uploading ${ExploreConstants.INSTRUCTION_FILE_NAME}",
+                                phase = "Preparing Drive folders",
                                 detail = msg
                             )
                         )
                     }
                 ) {
-                    drive.uploadText(
-                        parentId = sessionFolder.id,
-                        fileName = ExploreConstants.INSTRUCTION_FILE_NAME,
-                        mimeType = "text/plain; charset=utf-8",
-                        content = normalizedInstruction
+                    drive.findOrCreateFolder(
+                        name = ExploreConstants.EXPLORE_SUBFOLDER_NAME,
+                        parentId = config.bridgeFolderId
                     )
                 }
+
+                val createdSessionFolder = runWithTransientRetry(
+                    deadlineMs = deadlineMs,
+                    maxWindowMs = config.maxUploadRetryWindowMs,
+                    onRetry = { msg ->
+                        onState(
+                            ExploreState.Running(
+                                sessionId = baseSessionName,
+                                step = 0,
+                                phase = "Creating session folder",
+                                detail = msg
+                            )
+                        )
+                    }
+                ) {
+                    drive.createUniqueSessionFolder(
+                        exploreFolderId = exploreFolder.id,
+                        baseName = baseSessionName
+                    )
+                }
+
+                sessionFolderId = createdSessionFolder.id
+                sessionId = createdSessionFolder.name
+                logStore.startSession(
+                    sessionId = createdSessionFolder.name,
+                    startedAtIso = nowIso()
+                )
+
+                preStepJob?.join()
+                createdSessionFolder
             }
 
             var lastAction = "start"
@@ -304,8 +283,7 @@ class ExploreSessionRunner(
                         screenW = captured.width,
                         screenH = captured.height,
                         lastAction = lastAction,
-                        timestamp = nowIso(),
-                        instruction = if (step == 1) normalizedInstruction else null
+                        timestamp = nowIso()
                     )
                     val metaJson = ExploreJsonCodec.serializeStepMetadata(stepMeta)
 
