@@ -255,9 +255,108 @@ class ExploreSessionRunnerTest {
         assertEquals("Stopped by user", capturedResult?.endReason)
     }
 
+    @Test
+    fun dispatchesSwipeAndGlobalActionsAndRecordsAuditLog() = runTest {
+        var fakeClockMs = 1_700_000_000_000L
+        val fakeDevice = FakeExploreDevice(width = 1000, height = 2000)
+        val fakeDrive = FakeExploreDrive(
+            scriptedActions = mapOf(
+                "step-001-action.json" to """{"action":"swipe","x1":0.5,"y1":0.95,"x2":0.5,"y2":0.25,"duration_ms":450,"element":"home_gesture","reason":"swipe up","delay_after_ms":500}""",
+                "step-002-action.json" to """{"action":"swipe","x1":0.2,"y1":0.8,"x2":0.2,"y2":0.2,"reason":"scroll list","delay_after_ms":300}""",
+                "step-003-action.json" to """{"action":"global","global_action":"recents","reason":"open switcher","delay_after_ms":400}""",
+                "step-004-action.json" to """{"action":"global","global_action":"home","reason":"go home","delay_after_ms":400}""",
+                "step-005-action.json" to """{"action":"done","reason":"switched apps"}"""
+            )
+        )
+        val logStore = ExploreLogStore(tempFolder.newFolder("logs_switch"))
+        val runner = ExploreSessionRunner(
+            device = fakeDevice,
+            drive = fakeDrive,
+            logStore = logStore,
+            tempDir = tempFolder.newFolder("cache_switch"),
+            nowMs = { fakeClockMs },
+            sessionFolderNameFormatter = { "2026-12-22-0700" },
+            sleepFn = { ms -> fakeClockMs += ms }
+        )
+
+        val result = runner.run(
+            config = ExploreRunConfig(bridgeFolderId = "bridge_root"),
+            onState = {}
+        )
+
+        assertFalse(result.isError)
+        assertTrue(result.logUploaded)
+        assertEquals(5, result.totalSteps)
+        assertTrue(result.endReason.contains("switched apps"))
+
+        assertEquals(
+            listOf(
+                "swipe(499.5,1899.05->499.5,499.75,450ms)",
+                "swipe(199.8,1599.2->199.8,399.8,300ms)",
+                "global(recents)",
+                "global(home)"
+            ),
+            fakeDevice.executedActions
+        )
+
+        assertEquals("start", JSONObject(fakeDrive.uploadedTexts["step-001.json"]!!).getString("last_action"))
+        assertEquals("swipe home_gesture", JSONObject(fakeDrive.uploadedTexts["step-002.json"]!!).getString("last_action"))
+        assertEquals("swipe", JSONObject(fakeDrive.uploadedTexts["step-003.json"]!!).getString("last_action"))
+        assertEquals("global recents", JSONObject(fakeDrive.uploadedTexts["step-004.json"]!!).getString("last_action"))
+        assertEquals("global home", JSONObject(fakeDrive.uploadedTexts["step-005.json"]!!).getString("last_action"))
+
+        val uploadedLog = JSONObject(fakeDrive.uploadedTexts["explore-log.json"]!!)
+        val steps = uploadedLog.getJSONArray("steps")
+        assertEquals(5, steps.length())
+        assertEquals(450L, steps.getJSONObject(0).getLong("duration_ms"))
+        assertEquals(0.95, steps.getJSONObject(0).getDouble("y1"), 1e-6)
+        assertEquals(300L, steps.getJSONObject(1).getLong("duration_ms"))
+        assertEquals("recents", steps.getJSONObject(2).getString("global_action"))
+        assertEquals("home", steps.getJSONObject(3).getString("global_action"))
+    }
+
+    @Test
+    fun failsCleanlyWhenGlobalActionFails() = runTest {
+        var fakeClockMs = 1_700_000_000_000L
+        val fakeDevice = FakeExploreDevice(
+            width = 1080,
+            height = 2400,
+            failGlobalAction = true
+        )
+        val fakeDrive = FakeExploreDrive(
+            scriptedActions = mapOf(
+                "step-001-action.json" to """{"action":"global","global_action":"quick_settings"}"""
+            )
+        )
+        val logStore = ExploreLogStore(tempFolder.newFolder("logs_global_fail"))
+        val runner = ExploreSessionRunner(
+            device = fakeDevice,
+            drive = fakeDrive,
+            logStore = logStore,
+            tempDir = tempFolder.newFolder("cache_global_fail"),
+            nowMs = { fakeClockMs },
+            sessionFolderNameFormatter = { "2026-12-22-0800" },
+            sleepFn = { ms -> fakeClockMs += ms }
+        )
+
+        val result = runner.run(
+            config = ExploreRunConfig(bridgeFolderId = "bridge_root"),
+            onState = {}
+        )
+
+        assertTrue(result.isError)
+        assertTrue(result.logUploaded)
+        assertTrue(result.endReason.contains("quick_settings"))
+        val steps = JSONObject(fakeDrive.uploadedTexts["explore-log.json"]!!).getJSONArray("steps")
+        assertEquals("gesture_failed", steps.getJSONObject(0).getString("status"))
+        assertEquals("quick_settings", steps.getJSONObject(0).getString("global_action"))
+    }
+
     private class FakeExploreDevice(
         private val width: Int,
-        private val height: Int
+        private val height: Int,
+        private val failSwipe: Boolean = false,
+        private val failGlobalAction: Boolean = false
     ) : ExploreDeviceController {
         val executedActions = mutableListOf<String>()
 
@@ -277,9 +376,33 @@ class ExploreSessionRunnerTest {
             return Result.success(Unit)
         }
 
+        override suspend fun performSwipe(
+            x1Px: Float,
+            y1Px: Float,
+            x2Px: Float,
+            y2Px: Float,
+            durationMs: Long
+        ): Result<Unit> {
+            executedActions.add("swipe($x1Px,$y1Px->$x2Px,$y2Px,${durationMs}ms)")
+            return if (failSwipe) {
+                Result.failure(IllegalStateException("Simulated swipe failure"))
+            } else {
+                Result.success(Unit)
+            }
+        }
+
         override suspend fun performBack(): Result<Unit> {
             executedActions.add("back")
             return Result.success(Unit)
+        }
+
+        override suspend fun performGlobalAction(action: ExploreGlobalAction): Result<Unit> {
+            executedActions.add("global(${action.wireValue})")
+            return if (failGlobalAction) {
+                Result.failure(IllegalStateException("Simulated global action failure"))
+            } else {
+                Result.success(Unit)
+            }
         }
     }
 

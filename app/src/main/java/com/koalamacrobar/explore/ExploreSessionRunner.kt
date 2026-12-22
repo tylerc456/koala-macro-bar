@@ -21,7 +21,15 @@ interface ExploreDeviceController {
     suspend fun captureScreenshot(outputFile: File): Result<CapturedScreenshot>
     suspend fun performTap(xPx: Float, yPx: Float): Result<Unit>
     suspend fun performLongPress(xPx: Float, yPx: Float): Result<Unit>
+    suspend fun performSwipe(
+        x1Px: Float,
+        y1Px: Float,
+        x2Px: Float,
+        y2Px: Float,
+        durationMs: Long
+    ): Result<Unit>
     suspend fun performBack(): Result<Unit>
+    suspend fun performGlobalAction(action: ExploreGlobalAction): Result<Unit>
 }
 
 object AccessibilityExploreDeviceController : ExploreDeviceController {
@@ -34,8 +42,20 @@ object AccessibilityExploreDeviceController : ExploreDeviceController {
     override suspend fun performLongPress(xPx: Float, yPx: Float): Result<Unit> =
         MacroExecutionBridge.dispatchLongPress(xPx, yPx, ExploreConstants.LONG_PRESS_DURATION_MS)
 
+    override suspend fun performSwipe(
+        x1Px: Float,
+        y1Px: Float,
+        x2Px: Float,
+        y2Px: Float,
+        durationMs: Long
+    ): Result<Unit> =
+        MacroExecutionBridge.dispatchSwipe(x1Px, y1Px, x2Px, y2Px, durationMs)
+
     override suspend fun performBack(): Result<Unit> =
         MacroExecutionBridge.performBack()
+
+    override suspend fun performGlobalAction(action: ExploreGlobalAction): Result<Unit> =
+        MacroExecutionBridge.performGlobalAction(action)
 }
 
 data class ExploreRunConfig(
@@ -454,6 +474,51 @@ class ExploreSessionRunner(
                         lastAction = action.formatLastAction()
                     }
 
+                    ExploreActionType.SWIPE -> {
+                        val px1 = ExploreJsonCodec.normalizedToPixel(action.x1!!, captured.width)
+                        val py1 = ExploreJsonCodec.normalizedToPixel(action.y1!!, captured.height)
+                        val px2 = ExploreJsonCodec.normalizedToPixel(action.x2!!, captured.width)
+                        val py2 = ExploreJsonCodec.normalizedToPixel(action.y2!!, captured.height)
+                        val durationMs = (action.durationMs ?: ExploreConstants.DEFAULT_SWIPE_DURATION_MS)
+                            .coerceIn(
+                                ExploreConstants.MIN_SWIPE_DURATION_MS,
+                                ExploreConstants.MAX_SWIPE_DURATION_MS
+                            )
+                        onState(
+                            ExploreState.Running(
+                                sessionId = sessionFolder.name,
+                                step = step,
+                                phase = "Executing ${action.formatLastAction()}",
+                                lastAction = lastAction
+                            )
+                        )
+                        val execResult = device.performSwipe(px1, py1, px2, py2, durationMs)
+                        logStore.recordStep(
+                            ExploreLogEntry(
+                                step = step,
+                                action = action.action.wireValue,
+                                element = action.element,
+                                reason = action.reason,
+                                x1 = action.x1,
+                                y1 = action.y1,
+                                x2 = action.x2,
+                                y2 = action.y2,
+                                durationMs = durationMs,
+                                screenW = captured.width,
+                                screenH = captured.height,
+                                timestamp = nowIso(),
+                                status = if (execResult.isSuccess) "ok" else "gesture_failed"
+                            )
+                        )
+                        if (execResult.isFailure) {
+                            isError = true
+                            endReason =
+                                "Swipe failed at step $step: ${execResult.exceptionOrNull()?.message}"
+                            break
+                        }
+                        lastAction = action.formatLastAction()
+                    }
+
                     ExploreActionType.BACK -> {
                         onState(
                             ExploreState.Running(
@@ -479,6 +544,39 @@ class ExploreSessionRunner(
                         if (execResult.isFailure) {
                             isError = true
                             endReason = "Back action failed at step $step: ${execResult.exceptionOrNull()?.message}"
+                            break
+                        }
+                        lastAction = action.formatLastAction()
+                    }
+
+                    ExploreActionType.GLOBAL -> {
+                        val globalAction = action.globalAction!!
+                        onState(
+                            ExploreState.Running(
+                                sessionId = sessionFolder.name,
+                                step = step,
+                                phase = "Executing ${action.formatLastAction()}",
+                                lastAction = lastAction
+                            )
+                        )
+                        val execResult = device.performGlobalAction(globalAction)
+                        logStore.recordStep(
+                            ExploreLogEntry(
+                                step = step,
+                                action = action.action.wireValue,
+                                element = action.element,
+                                reason = action.reason,
+                                globalAction = globalAction.wireValue,
+                                screenW = captured.width,
+                                screenH = captured.height,
+                                timestamp = nowIso(),
+                                status = if (execResult.isSuccess) "ok" else "gesture_failed"
+                            )
+                        )
+                        if (execResult.isFailure) {
+                            isError = true
+                            endReason =
+                                "Global action '${globalAction.wireValue}' failed at step $step: ${execResult.exceptionOrNull()?.message}"
                             break
                         }
                         lastAction = action.formatLastAction()

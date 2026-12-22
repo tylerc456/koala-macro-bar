@@ -32,25 +32,52 @@ object ExploreJsonCodec {
         require(trimmed.isNotEmpty()) { "Action JSON is empty" }
         val obj = JSONObject(trimmed)
 
-        val actionRaw = obj.optString("action", "")
-        require(actionRaw.isNotBlank()) { "Action JSON missing required 'action' field" }
+        val actionRaw = (obj.opt("action") as? String)?.trim().orEmpty()
+        require(actionRaw.isNotEmpty()) { "Action JSON missing required 'action' field" }
         val actionType = ExploreActionType.fromWireValue(actionRaw)
 
-        val hasX = obj.has("x") && !obj.isNull("x")
-        val hasY = obj.has("y") && !obj.isNull("y")
-        val x = if (hasX) obj.getDouble("x") else null
-        val y = if (hasY) obj.getDouble("y") else null
+        var x: Double? = null
+        var y: Double? = null
+        var x1: Double? = null
+        var y1: Double? = null
+        var x2: Double? = null
+        var y2: Double? = null
+        var durationMs: Long? = null
+        var globalAction: ExploreGlobalAction? = null
 
-        if (actionType == ExploreActionType.TAP || actionType == ExploreActionType.LONG_PRESS) {
-            require(x != null && y != null) {
-                "Action '${actionType.wireValue}' requires numeric 'x' and 'y' coordinates in [0.0, 1.0]"
+        when (actionType) {
+            ExploreActionType.TAP, ExploreActionType.LONG_PRESS -> {
+                x = requireNormalizedCoord(obj, "x", actionType)
+                y = requireNormalizedCoord(obj, "y", actionType)
             }
-            require(x.isFinite() && y.isFinite()) {
-                "Action coordinates must be finite numbers"
+            ExploreActionType.SWIPE -> {
+                x1 = requireNormalizedCoord(obj, "x1", actionType)
+                y1 = requireNormalizedCoord(obj, "y1", actionType)
+                x2 = requireNormalizedCoord(obj, "x2", actionType)
+                y2 = requireNormalizedCoord(obj, "y2", actionType)
+                val rawDuration = optLongField(obj, "duration_ms")
+                    ?: ExploreConstants.DEFAULT_SWIPE_DURATION_MS
+                durationMs = rawDuration.coerceIn(
+                    ExploreConstants.MIN_SWIPE_DURATION_MS,
+                    ExploreConstants.MAX_SWIPE_DURATION_MS
+                )
             }
-            require(x in 0.0..1.0 && y in 0.0..1.0) {
-                "Action coordinates ($x, $y) must be normalized fractions in [0.0, 1.0]"
+            ExploreActionType.GLOBAL -> {
+                val rawGlobal = if (obj.has("global_action") && !obj.isNull("global_action")) {
+                    val value = obj.opt("global_action")
+                    require(value is String) {
+                        "Action 'global' requires string 'global_action' field"
+                    }
+                    value
+                } else {
+                    ""
+                }
+                require(rawGlobal.isNotBlank()) {
+                    "Action 'global' requires 'global_action' field (home, recents, notifications, quick_settings)"
+                }
+                globalAction = ExploreGlobalAction.fromWireValue(rawGlobal)
             }
+            ExploreActionType.BACK, ExploreActionType.DONE, ExploreActionType.STOP -> Unit
         }
 
         val element = if (obj.has("element") && !obj.isNull("element")) {
@@ -65,21 +92,58 @@ object ExploreJsonCodec {
             null
         }
 
-        val rawDelay = if (obj.has("delay_after_ms") && !obj.isNull("delay_after_ms")) {
-            obj.getLong("delay_after_ms")
-        } else {
-            ExploreConstants.DEFAULT_DELAY_AFTER_MS
-        }
+        val rawDelay = optLongField(obj, "delay_after_ms") ?: ExploreConstants.DEFAULT_DELAY_AFTER_MS
         val delayAfterMs = rawDelay.coerceIn(0L, ExploreConstants.MAX_DELAY_AFTER_MS)
 
         return ExploreAction(
             action = actionType,
             x = x,
             y = y,
+            x1 = x1,
+            y1 = y1,
+            x2 = x2,
+            y2 = y2,
+            durationMs = durationMs,
+            globalAction = globalAction,
             element = element,
             reason = reason,
             delayAfterMs = delayAfterMs
         )
+    }
+
+    private fun requireNormalizedCoord(
+        obj: JSONObject,
+        key: String,
+        actionType: ExploreActionType
+    ): Double {
+        require(obj.has(key) && !obj.isNull(key)) {
+            "Action '${actionType.wireValue}' requires numeric '$key' coordinate in [0.0, 1.0]"
+        }
+        val raw = obj.opt(key)
+        require(raw is Number) {
+            "Action '${actionType.wireValue}' coordinate '$key' must be a number"
+        }
+        val value = raw.toDouble()
+        require(value.isFinite()) {
+            "Action coordinate '$key' must be a finite number"
+        }
+        require(value in 0.0..1.0) {
+            "Action coordinate '$key' ($value) must be a normalized fraction in [0.0, 1.0]"
+        }
+        return value
+    }
+
+    private fun optLongField(obj: JSONObject, key: String): Long? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        val raw = obj.opt(key)
+        require(raw is Number) {
+            "Field '$key' must be a number"
+        }
+        val asDouble = raw.toDouble()
+        require(asDouble.isFinite()) {
+            "Field '$key' must be a finite number"
+        }
+        return raw.toLong()
     }
 
     fun serializeSessionLog(log: ExploreSessionLog): String {
@@ -103,6 +167,12 @@ object ExploreJsonCodec {
             if (entry.reason != null) item.put("reason", entry.reason)
             if (entry.x != null) item.put("x", entry.x)
             if (entry.y != null) item.put("y", entry.y)
+            if (entry.x1 != null) item.put("x1", entry.x1)
+            if (entry.y1 != null) item.put("y1", entry.y1)
+            if (entry.x2 != null) item.put("x2", entry.x2)
+            if (entry.y2 != null) item.put("y2", entry.y2)
+            if (entry.durationMs != null) item.put("duration_ms", entry.durationMs)
+            if (entry.globalAction != null) item.put("global_action", entry.globalAction)
             if (entry.screenW != null) item.put("screen_w", entry.screenW)
             if (entry.screenH != null) item.put("screen_h", entry.screenH)
             item.put("timestamp", entry.timestamp)

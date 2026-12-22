@@ -9,6 +9,9 @@ object ExploreConstants {
     const val MAX_DELAY_AFTER_MS = 30_000L
     const val TAP_DURATION_MS = 50L
     const val LONG_PRESS_DURATION_MS = 700L
+    const val DEFAULT_SWIPE_DURATION_MS = 300L
+    const val MIN_SWIPE_DURATION_MS = 50L
+    const val MAX_SWIPE_DURATION_MS = 2_000L
 
     const val DEFAULT_BRIDGE_FOLDER_NAME = "Agent Bridge"
     const val EXPLORE_SUBFOLDER_NAME = "explore"
@@ -24,7 +27,9 @@ object ExploreConstants {
 enum class ExploreActionType(val wireValue: String) {
     TAP("tap"),
     LONG_PRESS("long_press"),
+    SWIPE("swipe"),
     BACK("back"),
+    GLOBAL("global"),
     DONE("done"),
     STOP("stop");
 
@@ -33,6 +38,21 @@ enum class ExploreActionType(val wireValue: String) {
             val normalized = value.trim().lowercase()
             return entries.firstOrNull { it.wireValue == normalized }
                 ?: throw IllegalArgumentException("Unsupported explore action: '$value'")
+        }
+    }
+}
+
+enum class ExploreGlobalAction(val wireValue: String) {
+    HOME("home"),
+    RECENTS("recents"),
+    NOTIFICATIONS("notifications"),
+    QUICK_SETTINGS("quick_settings");
+
+    companion object {
+        fun fromWireValue(value: String): ExploreGlobalAction {
+            val normalized = value.trim().lowercase()
+            return entries.firstOrNull { it.wireValue == normalized }
+                ?: throw IllegalArgumentException("Unsupported global action: '$value'")
         }
     }
 }
@@ -49,6 +69,12 @@ data class ExploreAction(
     val action: ExploreActionType,
     val x: Double? = null,
     val y: Double? = null,
+    val x1: Double? = null,
+    val y1: Double? = null,
+    val x2: Double? = null,
+    val y2: Double? = null,
+    val durationMs: Long? = null,
+    val globalAction: ExploreGlobalAction? = null,
     val element: String? = null,
     val reason: String? = null,
     val delayAfterMs: Long = ExploreConstants.DEFAULT_DELAY_AFTER_MS
@@ -60,7 +86,13 @@ data class ExploreAction(
                 if (cleanElement.isNotEmpty()) "tap $cleanElement" else "tap"
             ExploreActionType.LONG_PRESS ->
                 if (cleanElement.isNotEmpty()) "long_press $cleanElement" else "long_press"
+            ExploreActionType.SWIPE ->
+                if (cleanElement.isNotEmpty()) "swipe $cleanElement" else "swipe"
             ExploreActionType.BACK -> "back"
+            ExploreActionType.GLOBAL -> {
+                val target = globalAction?.wireValue.orEmpty()
+                if (target.isNotEmpty()) "global $target" else "global"
+            }
             ExploreActionType.DONE -> "done"
             ExploreActionType.STOP -> "stop"
         }
@@ -74,6 +106,12 @@ data class ExploreLogEntry(
     val reason: String? = null,
     val x: Double? = null,
     val y: Double? = null,
+    val x1: Double? = null,
+    val y1: Double? = null,
+    val x2: Double? = null,
+    val y2: Double? = null,
+    val durationMs: Long? = null,
+    val globalAction: String? = null,
     val screenW: Int? = null,
     val screenH: Int? = null,
     val timestamp: String,

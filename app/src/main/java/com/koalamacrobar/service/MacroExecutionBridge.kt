@@ -2,6 +2,8 @@ package com.koalamacrobar.service
 
 import com.koalamacrobar.data.MacroConfig
 import com.koalamacrobar.data.MacroDefinition
+import com.koalamacrobar.explore.ExploreConstants
+import com.koalamacrobar.explore.ExploreGlobalAction
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -113,6 +115,26 @@ object MacroExecutionBridge {
         }
     }
 
+    suspend fun dispatchSwipe(
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        durationMs: Long = ExploreConstants.DEFAULT_SWIPE_DURATION_MS
+    ): Result<Unit> {
+        val service = serviceRef?.get()
+            ?: return Result.failure(
+                IllegalStateException("Accessibility service is not connected.")
+            )
+        return if (service.dispatchSwipe(x1, y1, x2, y2, durationMs)) {
+            Result.success(Unit)
+        } else {
+            Result.failure(
+                IllegalStateException("Swipe gesture from ($x1, $y1) to ($x2, $y2) was cancelled.")
+            )
+        }
+    }
+
     suspend fun performBack(): Result<Unit> {
         val service = serviceRef?.get()
             ?: return Result.failure(
@@ -122,6 +144,20 @@ object MacroExecutionBridge {
             Result.success(Unit)
         } else {
             Result.failure(IllegalStateException("Global back action failed."))
+        }
+    }
+
+    suspend fun performGlobalAction(action: ExploreGlobalAction): Result<Unit> {
+        val service = serviceRef?.get()
+            ?: return Result.failure(
+                IllegalStateException("Accessibility service is not connected.")
+            )
+        return if (service.performExploreGlobalAction(action)) {
+            Result.success(Unit)
+        } else {
+            Result.failure(
+                IllegalStateException("Global action '${action.wireValue}' failed.")
+            )
         }
     }
 }
