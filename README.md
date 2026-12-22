@@ -420,3 +420,5 @@ Located on-device at `/data/data/com.koalamacrobar/files/macros.json`:
 - `delay_ms`: milliseconds to wait after each tap before executing the next step.
 - `tap_duration_ms` *(optional, default `50`)*: hold duration of the tap gesture in milliseconds.
 - `x` / `y` *(optional on a step)*: inline pixel coordinates that override a named `target`.
+
+Verified UI procedure documentation that Mark reads before driving Explore Mode, updated whenever a new procedure is verified: see [docs/procedures/](docs/procedures/).
