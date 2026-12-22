@@ -19,7 +19,7 @@ class DriveBridgeClientTest {
         )
 
         val body = client.buildMultipartRelatedBody(
-            metadataJson = """{"name":"step-001.png","parents":["abc123"]}""",
+            metadataJson = """{"name":"step-001.jpg","parents":["abc123"]}""",
             mediaBody = byteArrayOf(1, 2, 3, 4).toRequestBody("image/png".toMediaType())
         )
 
@@ -34,7 +34,7 @@ class DriveBridgeClientTest {
             "Expected JSON Content-Type header in:\n$wire",
             wire.contains("Content-Type: application/json; charset=utf-8", ignoreCase = true)
         )
-        assertTrue(wire.contains("""{"name":"step-001.png","parents":["abc123"]}"""))
+        assertTrue(wire.contains("""{"name":"step-001.jpg","parents":["abc123"]}"""))
         assertTrue(wire.contains("Content-Type: image/png"))
     }
 

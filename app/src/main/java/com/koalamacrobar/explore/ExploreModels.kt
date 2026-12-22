@@ -5,7 +5,7 @@ object ExploreConstants {
     const val MAX_BATCH_STEPS = 50
     const val MAX_TOTAL_ACTIONS = 1000
     const val MAX_DURATION_MS = 4L * 60L * 60L * 1000L // 4 hours
-    const val POLL_INTERVAL_MS = 10_000L // 10 seconds
+    const val POLL_INTERVAL_MS = 2_000L // 2 seconds
     const val POLL_TIMEOUT_MS = 30L * 60L * 1000L // 30 minutes
     const val DEFAULT_DELAY_AFTER_MS = 800L
     const val MAX_DELAY_AFTER_MS = 30_000L

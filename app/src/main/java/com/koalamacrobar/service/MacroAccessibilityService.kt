@@ -154,7 +154,7 @@ class MacroAccessibilityService : AccessibilityService() {
 
     /**
      * Captures the default display at native resolution via AccessibilityService.takeScreenshot()
-     * (Android 11+, no MediaProjection) and writes it as a lossless PNG to [outputFile].
+     * (Android 11+, no MediaProjection) and downscales it to half resolution and writes it as a JPEG to [outputFile].
      */
     suspend fun captureScreenshot(outputFile: File): Result<CapturedScreenshot> {
         var lastError: Throwable? = null
@@ -267,15 +267,22 @@ class MacroAccessibilityService : AccessibilityService() {
 
                             outputFile.parentFile?.mkdirs()
                             val tempFile = File(outputFile.parentFile, "${outputFile.name}.tmp")
-                            val compressed = FileOutputStream(tempFile).use { out ->
-                                softwareBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                            val scaledBitmap = Bitmap.createScaledBitmap(
+                                softwareBitmap, width / 2, height / 2, true
+                            )
+                            val compressed = try {
+                                FileOutputStream(tempFile).use { out ->
+                                    scaledBitmap.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                                }
+                            } finally {
+                                scaledBitmap.recycle()
                             }
                             if (!compressed) {
                                 tempFile.delete()
                                 if (cont.isActive) {
                                     cont.resume(
                                         ScreenshotAttempt.Failure(
-                                            IllegalStateException("PNG compression failed")
+                                            IllegalStateException("JPEG compression failed")
                                         )
                                     )
                                 }

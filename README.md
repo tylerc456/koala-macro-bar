@@ -11,7 +11,7 @@ A minimal Android 14+ (API 34+, no root) Kotlin app that renders a compact alway
    - Drag handle (`≡`) with screen-bound clamping, accessibility status indicator dot, dynamic macro buttons loaded from `macros.json`, **ASK** (starts Explore Mode, opens the Muse chat app, and taps its composer microphone), **EXPLORE** trigger, instant red **STOP** button (kills macros and Explore sessions immediately), **CAL** shortcut, and **Minimize** (`—`) toggle that collapses into a draggable `K` bubble.
 2. **Accessibility Gesture & Screenshot Runner (`MacroAccessibilityService`)**
    - Runs ordered tap sequences via `AccessibilityService.dispatchGesture()` with per-step `delay_ms` (and optional `tap_duration_ms`), plus `long_press`, `swipe`, `GLOBAL_ACTION_BACK`, and global system actions (`home`, `recents`, `notifications`, `quick_settings`) for Explore Mode.
-   - Captures native-resolution PNG screenshots via `AccessibilityService.takeScreenshot()` (Android 11+, no `MediaProjection`) when Explore Mode is active.
+   - Captures half-resolution JPEG screenshots via `AccessibilityService.takeScreenshot()` (Android 11+, no `MediaProjection`) when Explore Mode is active.
    - Instant cancellation: pressing **STOP** on the overlay immediately cancels any in-progress macro or Explore session.
    - Configured with `android:canRetrieveWindowContent="false"` (never reads window accessibility trees).
 3. **Calibration Mode Overlay (`CalibrationOverlayController` + `CalibrationCaptureView`)**
@@ -193,7 +193,7 @@ Android 14+ aggressively freezes background services unless exempted, which can 
 
 ### Architecture
 The app contains **no vision models, no LLM calls, and no API keys**. It acts purely as a hands-and-eyes bridge:
-1. Captures a native-resolution PNG screenshot via `AccessibilityService.takeScreenshot()` (no `MediaProjection` prompt).
+1. Captures a half-resolution JPEG screenshot via `AccessibilityService.takeScreenshot()` (no `MediaProjection` prompt).
 2. Uploads the screenshot and metadata JSON to your Google Drive `"Agent Bridge"` folder.
 3. Polls Drive every 10 seconds for the external agent's next instruction (`step-NNN-action.json`).
 4. Dispatches the requested action (`tap`, `long_press`, `swipe`, `back`, `global`, or a sequential `batch` of actions), waits `delay_after_ms`, and repeats.
@@ -232,7 +232,7 @@ Tapping **ASK** on the floating macro bar runs a fixed internal sequence so you 
    - First resolves a launcher intent for an app labeled `"Muse"` (or uses an optional explicit `ask_muse.package_name` override from `macros.json`) and launches it directly.
    - If Muse cannot be resolved or launched by package name, falls back via the existing `AccessibilityService`: dispatches `GLOBAL_ACTION_HOME`, waits `1200ms`, and taps normalized `(0.314, 0.72)` (the Muse icon on the home screen).
 3. **Waits for Muse to settle & taps the microphone:** Waits `1500ms` for Muse to settle, then dispatches an accessibility tap on the Muse chat composer microphone at normalized `(0.895, 0.878)` (assuming the soft keyboard is closed).
-4. **Hands control to you:** Stops the internal sequence there — speak your instruction (starting with `"Explore mode"`) and tap Send in Muse yourself. The Explore session stays active, captures `step-001.png` / `step-001.json`, and polls Drive for agent actions as usual.
+4. **Hands control to you:** Stops the internal sequence there — speak your instruction (starting with `"Explore mode"`) and tap Send in Muse yourself. The Explore session stays active, captures `step-001.jpg` / `step-001.json`, and polls Drive for agent actions as usual.
 5. **Non-consuming & resilient:**
    - The Muse launch and mic tap are a fixed internal sequence — they do **not** consume Explore steps, do **not** wait for action files, and do **not** upload `instruction.txt`.
    - If bringing Muse to the foreground or tapping the mic fails, the app displays a toast explaining what failed and **still keeps the Explore session running**.
@@ -247,10 +247,10 @@ Each session creates a unique subfolder inside your `"Agent Bridge"` folder so r
 Agent Bridge/
 └── explore/
     └── <YYYY-MM-DD-HHMM>/          (appends -02, -03, ... if started within the same minute)
-        ├── step-001.png             Native-resolution PNG screenshot (uploaded first)
-        ├── step-001.json            Step metadata (uploaded after PNG is ready)
-        ├── step-001-action.json     Written by the external agent (polled every 10s)
-        ├── step-002.png
+        ├── step-001.jpg             Half-resolution JPEG screenshot (uploaded first)
+        ├── step-001.json            Step metadata (uploaded after JPEG is ready)
+        ├── step-001-action.json     Written by the external agent (polled every 2s)
+        ├── step-002.jpg
         ├── step-002.json
         ├── step-002-action.json
         ├── ...
@@ -258,7 +258,7 @@ Agent Bridge/
 ```
 
 #### App -> Agent: `step-NNN.json`
-Uploaded immediately after `step-NNN.png`:
+Uploaded immediately after `step-NNN.jpg`:
 ```json
 {
   "step": 1,
@@ -268,7 +268,7 @@ Uploaded immediately after `step-NNN.png`:
   "timestamp": "2026-12-22T05:30:00Z"
 }
 ```
-- `step`: 1-based step counter (`NNN` is 3-digit zero-padded in filenames, e.g., `step-001.png`, `step-001.json`).
+- `step`: 1-based step counter (`NNN` is 3-digit zero-padded in filenames, e.g., `step-001.jpg`, `step-001.json`).
 - `screen_w`, `screen_h`: native pixel dimensions of the captured screenshot.
 - `last_action`: `"start"` on step 1, then `"tap <element>"`, `"long_press <element>"`, `"swipe <element>"`, `"back"`, `"global <global_action>"`, or `"batch <element>"` (appending `"(interrupted at <index>)"` if a batch stopped early) on subsequent steps.
 - `timestamp`: ISO-8601 UTC timestamp.
@@ -280,7 +280,7 @@ Polled every **10 seconds**. Supported `action` values are `"tap"`, `"long_press
 - **`"swipe"`**: requires normalized start/end coordinates `x1`, `y1`, `x2`, `y2` in `[0.0, 1.0]` and optional `duration_ms` *(default `300`, clamped to `50..2000`)*. Dispatched via `AccessibilityService.dispatchGesture()` along a linear path from `(x1, y1)` to `(x2, y2)` over `duration_ms` — useful for scrolling, opening drawers, bottom-edge home swipes, or slower swipe-up recents gestures.
 - **`"back"`**: executes `AccessibilityService.performGlobalAction(GLOBAL_ACTION_BACK)`.
 - **`"global"`**: requires `"global_action"` set to one of `"home"`, `"recents"`, `"notifications"`, or `"quick_settings"`. Executed via `AccessibilityService.performGlobalAction()` (`GLOBAL_ACTION_HOME`, `GLOBAL_ACTION_RECENTS`, `GLOBAL_ACTION_NOTIFICATIONS`, `GLOBAL_ACTION_QUICK_SETTINGS`). Prefer `"global"` over edge swipes for reliable app switching.
-- **`"batch"`**: executes a known sequence of actions without a screenshot round-trip between sub-steps. Requires `"steps"`: a non-empty JSON array of at most **50** sub-actions. Each entry in `steps` uses the same schema and validation as a top-level action (`tap`, `long_press`, `swipe`, `back`, `global`), except nested `"batch"`, `"done"`, and `"stop"` are not allowed. Steps run sequentially, honoring each sub-step's `delay_after_ms` *(default `800`, clamped to `0..30000`)*; top-level `delay_after_ms` on `"batch"` defaults to `0`. The **STOP** kill switch interrupts a running batch between steps. After the batch completes (or is interrupted), the app captures and uploads the next screenshot (`step-(NNN+1).png` + `step-(NNN+1).json`) so the agent can verify the result.
+- **`"batch"`**: executes a known sequence of actions without a screenshot round-trip between sub-steps. Requires `"steps"`: a non-empty JSON array of at most **50** sub-actions. Each entry in `steps` uses the same schema and validation as a top-level action (`tap`, `long_press`, `swipe`, `back`, `global`), except nested `"batch"`, `"done"`, and `"stop"` are not allowed. Steps run sequentially, honoring each sub-step's `delay_after_ms` *(default `800`, clamped to `0..30000`)*; top-level `delay_after_ms` on `"batch"` defaults to `0`. The **STOP** kill switch interrupts a running batch between steps. After the batch completes (or is interrupted), the app captures and uploads the next screenshot (`step-(NNN+1).jpg` + `step-(NNN+1).json`) so the agent can verify the result.
 - **`"done"`**: ends the session normally and uploads `explore-log.json`.
 - **`"stop"`**: ends the session immediately and uploads `explore-log.json`.
 

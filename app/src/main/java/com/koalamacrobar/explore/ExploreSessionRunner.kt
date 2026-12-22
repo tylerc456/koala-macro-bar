@@ -215,10 +215,10 @@ class ExploreSessionRunner(
                     )
                 )
 
-                val pngFileName = ExploreJsonCodec.stepScreenshotFileName(step)
+                val screenshotFileName = ExploreJsonCodec.stepScreenshotFileName(step)
                 val metaFileName = ExploreJsonCodec.stepMetadataFileName(step)
                 val actionFileName = ExploreJsonCodec.stepActionFileName(step)
-                val localPng = File(tempDir, pngFileName)
+                val localPng = File(tempDir, screenshotFileName)
 
                 val captured = device.captureScreenshot(localPng).getOrElse { err ->
                     isError = true
@@ -249,7 +249,7 @@ class ExploreSessionRunner(
                         ExploreState.Running(
                             sessionId = sessionFolder.name,
                             step = step,
-                            phase = "Uploading $pngFileName",
+                            phase = "Uploading $screenshotFileName",
                             lastAction = lastAction
                         )
                     )
@@ -263,7 +263,7 @@ class ExploreSessionRunner(
                                 ExploreState.Running(
                                     sessionId = sessionFolder.name,
                                     step = step,
-                                    phase = "Uploading $pngFileName",
+                                    phase = "Uploading $screenshotFileName",
                                     lastAction = lastAction,
                                     detail = msg
                                 )
@@ -272,8 +272,8 @@ class ExploreSessionRunner(
                     ) {
                         drive.uploadFile(
                             parentId = sessionFolder.id,
-                            fileName = pngFileName,
-                            mimeType = "image/png",
+                            fileName = screenshotFileName,
+                            mimeType = "image/jpeg",
                             file = captured.file
                         )
                     }
@@ -853,9 +853,9 @@ class ExploreSessionRunner(
         withContext(NonCancellable) {
             withTimeoutOrNull(timeoutMs) {
                 runCatching {
-                    val pngFileName = ExploreJsonCodec.stepScreenshotFileName(nextStep)
+                    val screenshotFileName = ExploreJsonCodec.stepScreenshotFileName(nextStep)
                     val metaFileName = ExploreJsonCodec.stepMetadataFileName(nextStep)
-                    val localPng = File(tempDir, pngFileName)
+                    val localPng = File(tempDir, screenshotFileName)
                     onState(
                         ExploreState.Running(
                             sessionId = sessionName,
@@ -868,8 +868,8 @@ class ExploreSessionRunner(
                     try {
                         drive.uploadFile(
                             parentId = sessionFolderId,
-                            fileName = pngFileName,
-                            mimeType = "image/png",
+                            fileName = screenshotFileName,
+                            mimeType = "image/jpeg",
                             file = captured.file
                         )
                         val stepMeta = ExploreStepMetadata(
