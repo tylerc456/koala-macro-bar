@@ -8,6 +8,8 @@ import android.graphics.Path
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import com.koalamacrobar.data.ResolvedStep
+import com.koalamacrobar.explore.ExploreConstants
+import com.koalamacrobar.explore.ExploreGlobalAction
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -184,9 +186,38 @@ class MacroAccessibilityService : AccessibilityService() {
             dispatchTap(x = x, y = y, durationMs = durationMs.coerceIn(500L, 3000L))
         }
 
+    suspend fun dispatchSwipe(
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        durationMs: Long = ExploreConstants.DEFAULT_SWIPE_DURATION_MS
+    ): Boolean = withContext(Dispatchers.Main.immediate) {
+        val clampedDuration = durationMs.coerceIn(
+            ExploreConstants.MIN_SWIPE_DURATION_MS,
+            ExploreConstants.MAX_SWIPE_DURATION_MS
+        )
+        val path = Path().apply {
+            moveTo(x1, y1)
+            lineTo(x2, y2)
+        }
+        dispatchPathGesture(path = path, durationMs = clampedDuration)
+    }
+
     suspend fun performBackAction(): Boolean =
         withContext(Dispatchers.Main.immediate) {
             performGlobalAction(GLOBAL_ACTION_BACK)
+        }
+
+    suspend fun performExploreGlobalAction(action: ExploreGlobalAction): Boolean =
+        withContext(Dispatchers.Main.immediate) {
+            val systemAction = when (action) {
+                ExploreGlobalAction.HOME -> GLOBAL_ACTION_HOME
+                ExploreGlobalAction.RECENTS -> GLOBAL_ACTION_RECENTS
+                ExploreGlobalAction.NOTIFICATIONS -> GLOBAL_ACTION_NOTIFICATIONS
+                ExploreGlobalAction.QUICK_SETTINGS -> GLOBAL_ACTION_QUICK_SETTINGS
+            }
+            performGlobalAction(systemAction)
         }
 
     private sealed interface ScreenshotAttempt {
@@ -311,11 +342,15 @@ class MacroAccessibilityService : AccessibilityService() {
             "takeScreenshot failed with error code $errorCode"
     }
 
-    private suspend fun dispatchTap(x: Float, y: Float, durationMs: Long): Boolean =
+    private suspend fun dispatchTap(x: Float, y: Float, durationMs: Long): Boolean {
+        val path = Path().apply {
+            moveTo(x, y)
+        }
+        return dispatchPathGesture(path = path, durationMs = durationMs)
+    }
+
+    private suspend fun dispatchPathGesture(path: Path, durationMs: Long): Boolean =
         suspendCancellableCoroutine { cont ->
-            val path = Path().apply {
-                moveTo(x, y)
-            }
             val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
             val gesture = GestureDescription.Builder()
                 .addStroke(stroke)

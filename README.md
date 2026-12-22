@@ -10,7 +10,7 @@ A minimal Android 14+ (API 34+, no root) Kotlin app that renders a compact alway
    - Compact vertical pill (`FloatingOverlayService`) running as an Android 14+ `specialUse` foreground service.
    - Drag handle (`≡`) with screen-bound clamping, accessibility status indicator dot, dynamic macro buttons loaded from `macros.json`, **EXPLORE** trigger, instant red **STOP** button (kills macros and Explore sessions immediately), **CAL** shortcut, and **Minimize** (`—`) toggle that collapses into a draggable `K` bubble.
 2. **Accessibility Gesture & Screenshot Runner (`MacroAccessibilityService`)**
-   - Runs ordered tap sequences via `AccessibilityService.dispatchGesture()` with per-step `delay_ms` (and optional `tap_duration_ms`), plus `long_press` and `GLOBAL_ACTION_BACK` for Explore Mode.
+   - Runs ordered tap sequences via `AccessibilityService.dispatchGesture()` with per-step `delay_ms` (and optional `tap_duration_ms`), plus `long_press`, `swipe`, `GLOBAL_ACTION_BACK`, and global system actions (`home`, `recents`, `notifications`, `quick_settings`) for Explore Mode.
    - Captures native-resolution PNG screenshots via `AccessibilityService.takeScreenshot()` (Android 11+, no `MediaProjection`) when Explore Mode is active.
    - Instant cancellation: pressing **STOP** on the overlay immediately cancels any in-progress macro or Explore session.
    - Configured with `android:canRetrieveWindowContent="false"` (never reads window accessibility trees).
@@ -147,14 +147,14 @@ Android 14+ aggressively freezes background services unless exempted, which can 
 > **WARNING — TEST PROJECTS ONLY**
 >
 > **Run Explore Mode ONLY in a throwaway / test project of the target app (such as a blank test song in Koala Sampler) — NEVER on real projects or irreplaceable work.**
-> An external agent is sending live taps, long presses, and back gestures to the screen. Keep the phone plugged into power and test with disposable data.
+> An external agent is sending live taps, long presses, swipes, back, and global navigation actions (including switching apps) to the screen. Keep the phone plugged into power and test with disposable data.
 
 ### Architecture
 The app contains **no vision models, no LLM calls, and no API keys**. It acts purely as a hands-and-eyes bridge:
 1. Captures a native-resolution PNG screenshot via `AccessibilityService.takeScreenshot()` (no `MediaProjection` prompt).
 2. Uploads the screenshot and metadata JSON to your Google Drive `"Agent Bridge"` folder.
 3. Polls Drive every 10 seconds for the external agent's next instruction (`step-NNN-action.json`).
-4. Dispatches the requested gesture (`tap`, `long_press`, or `back`), waits `delay_after_ms`, and repeats.
+4. Dispatches the requested action (`tap`, `long_press`, `swipe`, `back`, or `global`), waits `delay_after_ms`, and repeats.
 
 ### One-Time Google Drive Setup
 1. **Google Cloud OAuth Client (for personal sideloaded builds):**
@@ -213,11 +213,27 @@ Uploaded immediately after `step-NNN.png`:
 ```
 - `step`: 1-based step counter (`NNN` is 3-digit zero-padded in filenames, e.g., `step-001.png`, `step-001.json`).
 - `screen_w`, `screen_h`: native pixel dimensions of the captured screenshot.
-- `last_action`: `"start"` on step 1, then `"tap <element>"`, `"long_press <element>"`, or `"back"` on subsequent steps.
+- `last_action`: `"start"` on step 1, then `"tap <element>"`, `"long_press <element>"`, `"swipe <element>"`, `"back"`, or `"global <global_action>"` on subsequent steps.
 - `timestamp`: ISO-8601 UTC timestamp.
 
 #### Agent -> App: `step-NNN-action.json`
-Polled every **10 seconds**:
+Polled every **10 seconds**. Supported `action` values are `"tap"`, `"long_press"`, `"swipe"`, `"back"`, `"global"`, `"done"`, and `"stop"`:
+
+- **`"tap"` / `"long_press"`**: requires normalized coordinates `x` and `y` in `[0.0, 1.0]`, mapped onto `(screen_w, screen_h)` and dispatched via `AccessibilityService.dispatchGesture()`.
+- **`"swipe"`**: requires normalized start/end coordinates `x1`, `y1`, `x2`, `y2` in `[0.0, 1.0]` and optional `duration_ms` *(default `300`, clamped to `50..2000`)*. Dispatched via `AccessibilityService.dispatchGesture()` along a linear path from `(x1, y1)` to `(x2, y2)` over `duration_ms` — useful for scrolling, opening drawers, bottom-edge home swipes, or slower swipe-up recents gestures.
+- **`"back"`**: executes `AccessibilityService.performGlobalAction(GLOBAL_ACTION_BACK)`.
+- **`"global"`**: requires `"global_action"` set to one of `"home"`, `"recents"`, `"notifications"`, or `"quick_settings"`. Executed via `AccessibilityService.performGlobalAction()` (`GLOBAL_ACTION_HOME`, `GLOBAL_ACTION_RECENTS`, `GLOBAL_ACTION_NOTIFICATIONS`, `GLOBAL_ACTION_QUICK_SETTINGS`). Prefer `"global"` over edge swipes for reliable app switching.
+- **`"done"`**: ends the session normally and uploads `explore-log.json`.
+- **`"stop"`**: ends the session immediately and uploads `explore-log.json`.
+
+Common optional fields on any action:
+- `element` *(optional)*: semantic label logged and echoed into the next step's `last_action` (for `tap`, `long_press`, and `swipe`).
+- `reason` *(optional)*: free text from the agent, recorded in `explore-log.json`.
+- `delay_after_ms` *(optional, default `800`, clamped to `0..30000`)*: wait duration after executing the action before capturing `step-(NNN+1)`.
+
+**Examples**
+
+Tap a button:
 ```json
 {
   "action": "tap",
@@ -228,17 +244,43 @@ Polled every **10 seconds**:
   "delay_after_ms": 800
 }
 ```
-- `action`: one of `"tap"`, `"long_press"`, `"back"`, `"done"`, or `"stop"`.
-  - `"tap"` / `"long_press"`: requires normalized coordinates `x` and `y` in `[0.0, 1.0]`, mapped onto `(screen_w, screen_h)` and dispatched via `AccessibilityService.dispatchGesture()`.
-  - `"back"`: executes `GLOBAL_ACTION_BACK`.
-  - `"done"`: ends the session normally and uploads `explore-log.json`.
-  - `"stop"`: ends the session immediately and uploads `explore-log.json`.
-- `element` *(optional)*: semantic label logged and echoed into the next step's `last_action`.
-- `reason` *(optional)*: free text from the agent, recorded in `explore-log.json`.
-- `delay_after_ms` *(optional, default `800`, clamped to `0..30000`)*: wait duration after executing the action before capturing `step-(NNN+1)`.
+
+Swipe (scroll down a list or swipe up from the bottom edge):
+```json
+{
+  "action": "swipe",
+  "x1": 0.50,
+  "y1": 0.85,
+  "x2": 0.50,
+  "y2": 0.25,
+  "duration_ms": 300,
+  "element": "scroll_list",
+  "reason": "Scroll down to reveal more settings",
+  "delay_after_ms": 800
+}
+```
+
+Global system action (reliable app switching via Recents or Home):
+```json
+{
+  "action": "global",
+  "global_action": "recents",
+  "reason": "Open recent apps switcher to switch to another app",
+  "delay_after_ms": 1000
+}
+```
+
+```json
+{
+  "action": "global",
+  "global_action": "home",
+  "reason": "Return to Android home screen",
+  "delay_after_ms": 1000
+}
+```
 
 #### Audit Log: `explore-log.json`
-Written atomically after every step to `/data/data/com.koalamacrobar/files/explore-log.json` and uploaded to `explore/<YYYY-MM-DD-HHMM>/explore-log.json` when the session ends — so every step (`step`, `action`, `element`, `reason`, `x`, `y`, `screen_w`, `screen_h`, `timestamp`, `status`) and the end reason remain auditable even if Drive fails midway.
+Written atomically after every step to `/data/data/com.koalamacrobar/files/explore-log.json` and uploaded to `explore/<YYYY-MM-DD-HHMM>/explore-log.json` when the session ends — so every step (`step`, `action`, `element`, `reason`, `x`, `y`, `x1`, `y1`, `x2`, `y2`, `duration_ms`, `global_action`, `screen_w`, `screen_h`, `timestamp`, `status`) and the end reason remain auditable even if Drive fails midway.
 
 ### Safety Caps & Reliability
 - **Maximum steps:** `200` steps per session.
