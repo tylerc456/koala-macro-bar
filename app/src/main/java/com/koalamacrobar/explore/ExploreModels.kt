@@ -18,6 +18,7 @@ object ExploreConstants {
     const val DEFAULT_BRIDGE_FOLDER_NAME = "Agent Bridge"
     const val EXPLORE_SUBFOLDER_NAME = "explore"
     const val EXPLORE_LOG_FILE_NAME = "explore-log.json"
+    const val INSTRUCTION_FILE_NAME = "instruction.txt"
 
     // Scoped as narrowly as possible: drive.file for creating/uploading files,
     // plus optional drive.readonly for listing existing folders and reading
@@ -65,7 +66,8 @@ data class ExploreStepMetadata(
     val screenW: Int,
     val screenH: Int,
     val lastAction: String,
-    val timestamp: String
+    val timestamp: String,
+    val instruction: String? = null
 )
 
 data class ExploreAction(
@@ -150,6 +152,7 @@ data class ExploreSessionLog(
     val startedAt: String,
     val endedAt: String? = null,
     val endReason: String? = null,
+    val instruction: String? = null,
     val steps: List<ExploreLogEntry> = emptyList()
 )
 

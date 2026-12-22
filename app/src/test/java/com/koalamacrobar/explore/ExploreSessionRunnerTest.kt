@@ -642,6 +642,99 @@ class ExploreSessionRunnerTest {
         assertEquals("gesture_failed", subActions.getJSONObject(1).getString("status"))
     }
 
+    @Test
+    fun uploadsInstructionTxtBeforeStepOneAndLogsInstruction() = runTest {
+        var fakeClockMs = 1_700_000_000_000L
+        val fakeDevice = FakeExploreDevice(width = 1000, height = 2000)
+        val fakeDrive = FakeExploreDrive(
+            scriptedActions = mapOf(
+                "step-001-action.json" to """{"action":"back","delay_after_ms":100}""",
+                "step-002-action.json" to """{"action":"done","reason":"completed voice request"}"""
+            )
+        )
+        val logStore = ExploreLogStore(tempFolder.newFolder("logs_instruction"))
+        val runner = ExploreSessionRunner(
+            device = fakeDevice,
+            drive = fakeDrive,
+            logStore = logStore,
+            tempDir = tempFolder.newFolder("cache_instruction"),
+            nowMs = { fakeClockMs },
+            sessionFolderNameFormatter = { "2026-12-22-1300" },
+            sleepFn = { ms -> fakeClockMs += ms }
+        )
+
+        val result = runner.run(
+            config = ExploreRunConfig(
+                bridgeFolderId = "bridge_root",
+                instruction = "  Chop pad 1 into four slices  "
+            ),
+            onState = {}
+        )
+
+        assertFalse(result.isError)
+        assertTrue(result.logUploaded)
+        assertEquals(
+            listOf(
+                "instruction.txt",
+                "step-001.png",
+                "step-001.json",
+                "step-002.png",
+                "step-002.json",
+                "explore-log.json"
+            ),
+            fakeDrive.uploadOrder
+        )
+        assertEquals("Chop pad 1 into four slices", fakeDrive.uploadedTexts["instruction.txt"])
+        assertEquals("text/plain; charset=utf-8", fakeDrive.uploadedMimeTypes["instruction.txt"])
+
+        val step1Json = JSONObject(fakeDrive.uploadedTexts["step-001.json"]!!)
+        assertEquals("Chop pad 1 into four slices", step1Json.getString("instruction"))
+
+        val step2Json = JSONObject(fakeDrive.uploadedTexts["step-002.json"]!!)
+        assertFalse(step2Json.has("instruction"))
+
+        val uploadedLog = JSONObject(fakeDrive.uploadedTexts["explore-log.json"]!!)
+        assertEquals("Chop pad 1 into four slices", uploadedLog.getString("instruction"))
+    }
+
+    @Test
+    fun omitsInstructionTxtWhenAbsentAndLogsNullInstruction() = runTest {
+        var fakeClockMs = 1_700_000_000_000L
+        val fakeDevice = FakeExploreDevice(width = 1000, height = 2000)
+        val fakeDrive = FakeExploreDrive(
+            scriptedActions = mapOf(
+                "step-001-action.json" to """{"action":"done","reason":"no instruction session"}"""
+            )
+        )
+        val logStore = ExploreLogStore(tempFolder.newFolder("logs_no_instruction"))
+        val runner = ExploreSessionRunner(
+            device = fakeDevice,
+            drive = fakeDrive,
+            logStore = logStore,
+            tempDir = tempFolder.newFolder("cache_no_instruction"),
+            nowMs = { fakeClockMs },
+            sessionFolderNameFormatter = { "2026-12-22-1400" },
+            sleepFn = { ms -> fakeClockMs += ms }
+        )
+
+        val result = runner.run(
+            config = ExploreRunConfig(
+                bridgeFolderId = "bridge_root",
+                instruction = null
+            ),
+            onState = {}
+        )
+
+        assertFalse(result.isError)
+        assertTrue(result.logUploaded)
+        assertFalse(fakeDrive.uploadedTexts.containsKey("instruction.txt"))
+        assertFalse(JSONObject(fakeDrive.uploadedTexts["step-001.json"]!!).has("instruction"))
+
+        val uploadedLog = JSONObject(fakeDrive.uploadedTexts["explore-log.json"]!!)
+        assertTrue(uploadedLog.has("instruction"))
+        assertTrue(uploadedLog.isNull("instruction"))
+    }
+
     private class FakeExploreDevice(
         private val width: Int,
         private val height: Int,
@@ -703,6 +796,7 @@ class ExploreSessionRunnerTest {
     ) : ExploreDriveGateway {
         val uploadOrder = mutableListOf<String>()
         val uploadedTexts = linkedMapOf<String, String>()
+        val uploadedMimeTypes = linkedMapOf<String, String>()
 
         override suspend fun listFolders(limit: Int): List<DriveFolder> =
             listOf(DriveFolder("bridge_root", "Agent Bridge"))
@@ -729,6 +823,7 @@ class ExploreSessionRunnerTest {
                 throw IOException("Simulated Wi-Fi drop during PNG upload")
             }
             uploadOrder.add(fileName)
+            uploadedMimeTypes[fileName] = mimeType
             return "file_$fileName"
         }
 
@@ -740,6 +835,7 @@ class ExploreSessionRunnerTest {
         ): String {
             uploadOrder.add(fileName)
             uploadedTexts[fileName] = content
+            uploadedMimeTypes[fileName] = mimeType
             return "file_$fileName"
         }
 

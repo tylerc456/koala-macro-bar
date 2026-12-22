@@ -30,6 +30,7 @@ import com.koalamacrobar.R
 import com.koalamacrobar.data.MacroConfig
 import com.koalamacrobar.data.MacroDefinition
 import com.koalamacrobar.data.MacroRepository
+import com.koalamacrobar.explore.AskVoiceCoordinator
 import com.koalamacrobar.explore.DriveAuthManager
 import com.koalamacrobar.explore.ExploreForegroundService
 import com.koalamacrobar.explore.ExplorePreferences
@@ -63,6 +64,7 @@ class FloatingOverlayService : Service() {
     private var minimizedBubble: View? = null
     private var macroButtonsContainer: LinearLayout? = null
     private var statusBadge: TextView? = null
+    private var askButton: Button? = null
     private var exploreButton: Button? = null
     private var stopButton: Button? = null
     private var accessibilityDot: View? = null
@@ -171,6 +173,7 @@ class FloatingOverlayService : Service() {
         minimizedBubble = view.findViewById(R.id.pillMinimizedBubble)
         macroButtonsContainer = view.findViewById(R.id.macroButtonsContainer)
         statusBadge = view.findViewById(R.id.tvPillStatus)
+        askButton = view.findViewById(R.id.btnPillAsk)
         exploreButton = view.findViewById(R.id.btnPillExplore)
         stopButton = view.findViewById(R.id.btnPillStop)
         accessibilityDot = view.findViewById(R.id.viewA11yDot)
@@ -204,6 +207,10 @@ class FloatingOverlayService : Service() {
 
         view.findViewById<View>(R.id.btnPillCalibrate).setOnClickListener {
             openCalibrationMode()
+        }
+
+        askButton?.setOnClickListener {
+            handleAskButtonClick()
         }
 
         exploreButton?.setOnClickListener {
@@ -241,6 +248,12 @@ class FloatingOverlayService : Service() {
         serviceScope.launch {
             ExploreSessionManager.state.collectLatest { exploreState ->
                 renderStatusControls(MacroExecutionBridge.runState.value, exploreState)
+            }
+        }
+
+        serviceScope.launch {
+            AskVoiceCoordinator.isListening.collectLatest {
+                renderStatusControls(MacroExecutionBridge.runState.value, ExploreSessionManager.state.value)
             }
         }
 
@@ -326,14 +339,24 @@ class FloatingOverlayService : Service() {
         }
     }
 
+    private fun handleAskButtonClick() {
+        if (!checkExplorePrerequisites()) return
+        ExploreForegroundService.startAsk(this)
+    }
+
     private fun handleExploreButtonClick() {
+        if (!checkExplorePrerequisites()) return
+        ExploreForegroundService.start(this)
+    }
+
+    private fun checkExplorePrerequisites(): Boolean {
         if (ExploreSessionManager.isRunning.value) {
             Toast.makeText(
                 this,
                 "Explore Mode is running — tap STOP to end.",
                 Toast.LENGTH_SHORT
             ).show()
-            return
+            return false
         }
         if (!MacroExecutionBridge.isConnected()) {
             Toast.makeText(
@@ -342,7 +365,7 @@ class FloatingOverlayService : Service() {
                 Toast.LENGTH_LONG
             ).show()
             openDashboard()
-            return
+            return false
         }
         if (!driveAuthManager.isSignedInWithRequiredScopes() || explorePrefs.bridgeFolderId.isNullOrBlank()) {
             Toast.makeText(
@@ -351,9 +374,9 @@ class FloatingOverlayService : Service() {
                 Toast.LENGTH_LONG
             ).show()
             openDashboard()
-            return
+            return false
         }
-        ExploreForegroundService.start(this)
+        return true
     }
 
     private fun openDashboard() {
@@ -366,17 +389,27 @@ class FloatingOverlayService : Service() {
         val badge = statusBadge ?: return
         val stop = stopButton ?: return
         val explore = exploreButton
+        val ask = askButton
 
+        val listening = AskVoiceCoordinator.isListening.value
         val exploring = exploreState is ExploreState.Running
+        ask?.setBackgroundResource(
+            if (listening) R.drawable.bg_ask_btn_running else R.drawable.bg_ask_btn
+        )
         explore?.setBackgroundResource(
-            if (exploring) R.drawable.bg_explore_btn_running else R.drawable.bg_explore_btn
+            if (exploring && !listening) R.drawable.bg_explore_btn_running else R.drawable.bg_explore_btn
         )
 
         if (exploring) {
             val runningExplore = exploreState as ExploreState.Running
             badge.visibility = View.VISIBLE
-            badge.text = "EXP ${runningExplore.step}"
-            badge.setTextColor(0xFF34D399.toInt())
+            if (listening) {
+                badge.text = "ASK"
+                badge.setTextColor(0xFFA5B4FC.toInt())
+            } else {
+                badge.text = "EXP ${runningExplore.step}"
+                badge.setTextColor(0xFF34D399.toInt())
+            }
             stop.setBackgroundResource(R.drawable.bg_stop_btn_active)
             stop.alpha = 1.0f
             return

@@ -66,6 +66,23 @@
                 android:orientation="vertical" />
         </ScrollView>
 
+        <!-- Ask Mark (Voice Instruction + Explore) Button -->
+        <Button
+            android:id="@+id/btnPillAsk"
+            android:layout_width="match_parent"
+            android:layout_height="30dp"
+            android:layout_marginTop="6dp"
+            android:background="@drawable/bg_ask_btn"
+            android:contentDescription="Ask Mark with voice instruction"
+            android:minHeight="0dp"
+            android:minWidth="0dp"
+            android:padding="0dp"
+            android:text="ASK"
+            android:textAllCaps="true"
+            android:textColor="#EEF2FF"
+            android:textSize="10sp"
+            android:textStyle="bold" />
+
         <!-- Explore Mode Button -->
         <Button
             android:id="@+id/btnPillExplore"
