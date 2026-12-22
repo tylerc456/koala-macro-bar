@@ -1,0 +1,25 @@
+{
+  "targets": {
+    "edit_btn": { "x": 180, "y": 2100 },
+    "tools_btn": { "x": 900, "y": 2100 },
+    "auto_chop_btn": { "x": 540, "y": 1460 },
+    "slices_4": { "x": 360, "y": 1220 },
+    "color_blue": { "x": 720, "y": 1640 },
+    "loop_toggle": { "x": 540, "y": 1920 }
+  },
+  "macros": [
+    {
+      "id": "4_slice_blue_loop",
+      "name": "4-Slice Blue Loop",
+      "short_label": "4S Blue",
+      "steps": [
+        { "target": "edit_btn", "delay_ms": 350 },
+        { "target": "tools_btn", "delay_ms": 300 },
+        { "target": "auto_chop_btn", "delay_ms": 350 },
+        { "target": "slices_4", "delay_ms": 300 },
+        { "target": "color_blue", "delay_ms": 250 },
+        { "target": "loop_toggle", "delay_ms": 150 }
+      ]
+    }
+  ]
+}

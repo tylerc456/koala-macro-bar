@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Koala Macro Bar</string>
+    <string name="accessibility_service_label">Koala Macro Bar Runner</string>
+    <string name="accessibility_service_description">Executes user-triggered tap sequences defined in macros.json via AccessibilityService gestures. Does not read screen content.</string>
+
+    <string name="notification_channel_name">Floating Macro Bar</string>
+    <string name="notification_channel_desc">Keeps the always-on-top Koala Macro Bar overlay active.</string>
+    <string name="overlay_notification_text">Floating macro toolbar is active.</string>
+    <string name="action_close_bar">Close Bar</string>
+
+    <string name="btn_start_floating_bar">Start Floating Bar</string>
+    <string name="btn_stop_floating_bar">Stop Floating Bar</string>
+    <string name="btn_launch_calibration">Calibration Mode</string>
+    <string name="pill_no_macros">No macros</string>
+
+    <string name="cal_btn_passthrough">Navigate App (Passthrough)</string>
+    <string name="cal_btn_arm">Arm Tap Capture</string>
+</resources>

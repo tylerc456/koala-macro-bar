@@ -1,0 +1,138 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content">
+
+    <!-- Expanded Compact Vertical Pill -->
+    <LinearLayout
+        android:id="@+id/pillExpandedContainer"
+        android:layout_width="72dp"
+        android:layout_height="wrap_content"
+        android:background="@drawable/bg_pill_surface"
+        android:gravity="center_horizontal"
+        android:orientation="vertical"
+        android:paddingHorizontal="6dp"
+        android:paddingVertical="8dp">
+
+        <!-- Drag Handle + Accessibility Status Dot -->
+        <LinearLayout
+            android:id="@+id/pillDragHandle"
+            android:layout_width="match_parent"
+            android:layout_height="24dp"
+            android:contentDescription="Drag toolbar"
+            android:gravity="center"
+            android:orientation="horizontal">
+
+            <View
+                android:id="@+id/viewA11yDot"
+                android:layout_width="7dp"
+                android:layout_height="7dp"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/bg_status_dot_off" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="≡"
+                android:textColor="#94A3B8"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Compact Step / Status Badge -->
+        <TextView
+            android:id="@+id/tvPillStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:gravity="center"
+            android:textColor="#38BDF8"
+            android:textSize="10sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <!-- Dynamic Macro Buttons Loaded from macros.json -->
+        <ScrollView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:fadeScrollbars="true"
+            android:overScrollMode="never">
+
+            <LinearLayout
+                android:id="@+id/macroButtonsContainer"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+        </ScrollView>
+
+        <!-- Instant Stop Button -->
+        <Button
+            android:id="@+id/btnPillStop"
+            android:layout_width="match_parent"
+            android:layout_height="32dp"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/bg_stop_btn_idle"
+            android:minHeight="0dp"
+            android:minWidth="0dp"
+            android:padding="0dp"
+            android:text="STOP"
+            android:textAllCaps="true"
+            android:textColor="#FFFFFF"
+            android:textSize="10.5sp"
+            android:textStyle="bold" />
+
+        <!-- Calibration Mode & Minimize Controls -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btnPillCalibrate"
+                android:layout_width="0dp"
+                android:layout_height="28dp"
+                android:layout_marginEnd="4dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_tool_btn"
+                android:contentDescription="Calibration Mode"
+                android:minHeight="0dp"
+                android:minWidth="0dp"
+                android:padding="0dp"
+                android:text="CAL"
+                android:textAllCaps="true"
+                android:textColor="#38BDF8"
+                android:textSize="9.5sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnPillMinimize"
+                android:layout_width="24dp"
+                android:layout_height="28dp"
+                android:background="@drawable/bg_tool_btn"
+                android:contentDescription="Minimize toolbar"
+                android:minHeight="0dp"
+                android:minWidth="0dp"
+                android:padding="0dp"
+                android:text="—"
+                android:textColor="#CBD5E1"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- Minimized Floating Bubble -->
+    <TextView
+        android:id="@+id/pillMinimizedBubble"
+        android:layout_width="44dp"
+        android:layout_height="44dp"
+        android:background="@drawable/bg_pill_bubble"
+        android:contentDescription="Expand Koala Macro Bar"
+        android:gravity="center"
+        android:text="K"
+        android:textColor="#38BDF8"
+        android:textSize="16sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
+</FrameLayout>
