@@ -120,4 +120,80 @@ class KoalaSyncJsonAndFormatterTest {
             KoalaSyncFormatter.formatOverlaySummary(fatal)
         )
     }
+
+    @Test
+    fun instructionRecordsRoundTripThroughJson() {
+        val original = listOf(
+            InstructionSyncRecord(
+                folderKey = "com.elf.koalasampler.documents::koala:songs",
+                songName = "MarkVMHouse4.koala",
+                documentId = "koala:songs/MarkVMHouse4.koala",
+                localSize = 1_234_567L,
+                localLastModified = 1_766_440_000_000L,
+                songMd5 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                audioMd5 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                hasInstructions = true,
+                uploadedAtMs = 1_766_440_100_000L,
+                driveAudioFileId = "drv-audio-1",
+                driveMetadataFileId = "drv-meta-1",
+                driveAudioFileName = "instructions-MarkVMHouse4-20261222-214820.wav"
+            ),
+            InstructionSyncRecord(
+                folderKey = "com.elf.koalasampler.documents::koala:songs",
+                songName = "NoPad.koala",
+                documentId = "koala:songs/NoPad.koala",
+                localSize = 50_000L,
+                localLastModified = null,
+                songMd5 = "cccccccccccccccccccccccccccccccc",
+                audioMd5 = null,
+                hasInstructions = false,
+                uploadedAtMs = 0L
+            )
+        )
+
+        val encoded = KoalaSyncJson.encodeInstructionRecords(original)
+        val decoded = KoalaSyncJson.decodeInstructionRecords(encoded)
+        assertEquals(original, decoded)
+    }
+
+    @Test
+    fun reportAndOverlayFormatterIncludeInstructionsUploadsAndErrors() {
+        val uploadedReport = SyncReport(
+            startedAtMs = 1_766_426_400_000L,
+            finishedAtMs = 1_766_426_405_000L,
+            driveFileCount = 1,
+            items = listOf(SyncItemResult("MarkSong.koala", SyncOutcome.DOWNLOADED, "new, 10 KB")),
+            uploadItems = listOf(
+                InstructionUploadItemResult(
+                    songName = "MarkVMHouse4.koala",
+                    outcome = InstructionUploadOutcome.UPLOADED,
+                    detail = "pad 'INSTRUCTIONS', 120.0 KB -> instructions-MarkVMHouse4-20261222-220000.wav",
+                    uploadedFileName = "instructions-MarkVMHouse4-20261222-220000.wav"
+                )
+            )
+        )
+        assertEquals(
+            "Synced: 1 downloaded, 1 instructions uploaded, 0 already synced, 0 skipped",
+            KoalaSyncFormatter.formatOverlaySummary(uploadedReport)
+        )
+        val fullText = KoalaSyncFormatter.formatReport(uploadedReport, timeZone = TimeZone.getTimeZone("UTC"))
+        assertTrue(fullText.contains("1 instructions uploaded"))
+        assertTrue(fullText.contains("Instructions uploaded:"))
+        assertTrue(fullText.contains("MarkVMHouse4.koala"))
+
+        val zeroDownloadsWithUploadError = SyncReport(
+            startedAtMs = 1_000L,
+            finishedAtMs = 2_000L,
+            driveFileCount = 0,
+            items = emptyList(),
+            uploadError = "Drive upload blocked (HTTP 403): drive.readonly alone cannot upload"
+        )
+        assertEquals(
+            "Synced: 0 downloaded, 0 already synced, 0 skipped, upload error",
+            KoalaSyncFormatter.formatOverlaySummary(zeroDownloadsWithUploadError)
+        )
+        val errText = KoalaSyncFormatter.formatReport(zeroDownloadsWithUploadError, timeZone = TimeZone.getTimeZone("UTC"))
+        assertTrue(errText.contains("Instructions upload error:"))
+        assertTrue(errText.contains("HTTP 403"))
+    }
 }

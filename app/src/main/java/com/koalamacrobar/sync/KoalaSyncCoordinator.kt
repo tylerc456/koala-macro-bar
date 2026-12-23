@@ -209,7 +209,7 @@ class KoalaSyncCoordinator(
                 )
             } else {
                 val overlaySummary = KoalaSyncFormatter.formatOverlaySummary(output.report)
-                val hasItemFailures = output.report.named(SyncOutcome.FAILED).isNotEmpty()
+                val hasItemFailures = output.report.hasFailures
                 _outcomeEvents.tryEmit(
                     KoalaSyncOutcomeEvent.Completed(
                         id = eventIds.incrementAndGet(),

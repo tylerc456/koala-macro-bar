@@ -56,12 +56,15 @@ class SafKoalaSongsFolder(
         return total
     }
 
+    override fun openInputStream(documentId: String): InputStream =
+        resolver.openInputStream(docUri(documentId))
+            ?: throw IllegalStateException("openInputStream returned null")
+
     override fun reportedSize(documentId: String): Long? =
         queryDocument(documentId, Document.COLUMN_SIZE) { c, i -> if (c.isNull(i)) null else c.getLong(i) }
 
     override fun readBackSize(documentId: String): Long {
-        val input = resolver.openInputStream(docUri(documentId))
-            ?: throw IllegalStateException("openInputStream returned null")
+        val input = openInputStream(documentId)
         var total = 0L
         input.use { stream ->
             val buf = ByteArray(64 * 1024)

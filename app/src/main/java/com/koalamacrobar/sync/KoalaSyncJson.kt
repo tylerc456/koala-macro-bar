@@ -58,6 +58,60 @@ object KoalaSyncJson {
         return out
     }
 
+    fun encodeInstructionRecords(records: List<InstructionSyncRecord>): String {
+        val arr = JSONArray()
+        records.forEach { r ->
+            arr.put(
+                JSONObject().apply {
+                    put("folderKey", r.folderKey)
+                    put("songName", r.songName)
+                    put("documentId", r.documentId)
+                    put("localSize", r.localSize)
+                    putOpt("localLastModified", r.localLastModified)
+                    put("songMd5", r.songMd5)
+                    putOpt("audioMd5", r.audioMd5)
+                    put("hasInstructions", r.hasInstructions)
+                    put("uploadedAtMs", r.uploadedAtMs)
+                    putOpt("driveAudioFileId", r.driveAudioFileId)
+                    putOpt("driveMetadataFileId", r.driveMetadataFileId)
+                    putOpt("driveAudioFileName", r.driveAudioFileName)
+                }
+            )
+        }
+        return arr.toString()
+    }
+
+    fun decodeInstructionRecords(json: String?): List<InstructionSyncRecord> {
+        if (json.isNullOrBlank()) return emptyList()
+        val arr = runCatching { JSONArray(json) }.getOrNull() ?: return emptyList()
+        val out = ArrayList<InstructionSyncRecord>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val record = runCatching {
+                InstructionSyncRecord(
+                    folderKey = o.getString("folderKey"),
+                    songName = o.getString("songName"),
+                    documentId = o.getString("documentId"),
+                    localSize = o.getLong("localSize"),
+                    localLastModified = if (o.has("localLastModified") && !o.isNull("localLastModified")) {
+                        o.getLong("localLastModified")
+                    } else {
+                        null
+                    },
+                    songMd5 = o.getString("songMd5"),
+                    audioMd5 = o.optStringOrNull("audioMd5"),
+                    hasInstructions = o.optBoolean("hasInstructions", false),
+                    uploadedAtMs = o.optLong("uploadedAtMs", 0L),
+                    driveAudioFileId = o.optStringOrNull("driveAudioFileId"),
+                    driveMetadataFileId = o.optStringOrNull("driveMetadataFileId"),
+                    driveAudioFileName = o.optStringOrNull("driveAudioFileName")
+                )
+            }.getOrNull()
+            if (record != null) out += record
+        }
+        return out
+    }
+
     /** Pending partials are stored as a list of {folderKey, name} pairs. */
     fun encodePending(pending: Set<Pair<String, String>>): String {
         val arr = JSONArray()

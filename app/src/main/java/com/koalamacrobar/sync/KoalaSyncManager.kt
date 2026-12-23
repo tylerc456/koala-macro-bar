@@ -4,11 +4,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.UriPermission
 import android.net.Uri
+import android.os.Build
+import com.koalamacrobar.BuildConfig
 import com.koalamacrobar.explore.DriveAuthException
 import com.koalamacrobar.explore.DriveAuthManager
 import com.koalamacrobar.explore.DriveRetryPolicy
 import com.koalamacrobar.explore.ExplorePreferences
 import com.koalamacrobar.explore.GoogleDriveBridgeClient
+import com.koalamacrobar.update.UpdateReleaseParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -108,12 +111,26 @@ object KoalaSyncManager {
                     folderId = KoalaSyncConstants.AGENT_BRIDGE_FOLDER_ID,
                     tokenProvider = driveAuthManager
                 )
+                val instructionsTarget = DriveInstructionsUploadTarget(
+                    driveClient = driveClient,
+                    bridgeFolderId = KoalaSyncConstants.AGENT_BRIDGE_FOLDER_ID,
+                    inboxFolderName = KoalaSyncConstants.INSTRUCTIONS_INBOX_FOLDER_NAME
+                )
+                val appVersion = UpdateReleaseParser.formatInstalledVersion(
+                    versionName = BuildConfig.VERSION_NAME,
+                    buildNumber = BuildConfig.BUILD_NUMBER,
+                    commitSha = BuildConfig.COMMIT_SHA
+                )
                 val syncer = KoalaSongSyncer(
                     folder = folder,
                     source = source,
                     store = syncPrefs,
                     folderKey = ready.folderKey,
                     cacheDir = File(appContext.cacheDir, "koala_sync"),
+                    instructionsTarget = instructionsTarget,
+                    instructionStore = syncPrefs,
+                    deviceName = buildDeviceLabel(),
+                    appVersion = appVersion,
                     log = { line -> progressLog(line) }
                 )
                 syncer.run() to syncer.lastFatalCause
@@ -285,6 +302,19 @@ object KoalaSyncManager {
         syncPrefs.lastSyncAtMs = now
         syncPrefs.lastSyncSummary =
             "Last sync: ${KoalaSyncFormatter.formatTimestamp(now)}\nSync failed: $message"
+    }
+
+    private fun buildDeviceLabel(): String {
+        val manufacturer = Build.MANUFACTURER?.trim().orEmpty()
+        val model = Build.MODEL?.trim().orEmpty()
+        val release = Build.VERSION.RELEASE?.trim().orEmpty()
+        val name = when {
+            manufacturer.isNotEmpty() && model.startsWith(manufacturer, ignoreCase = true) -> model
+            manufacturer.isNotEmpty() && model.isNotEmpty() -> "$manufacturer $model"
+            model.isNotEmpty() -> model
+            else -> "Android"
+        }
+        return if (release.isNotEmpty()) "$name (Android $release)" else name
     }
 
     private fun buildSyncDriveClient(driveAuthManager: DriveAuthManager): GoogleDriveBridgeClient =

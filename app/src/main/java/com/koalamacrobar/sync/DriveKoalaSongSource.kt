@@ -63,3 +63,23 @@ class DriveKoalaSongSource(
         }
     }
 }
+
+/**
+ * [InstructionsUploadTarget] backed by Macro Bar's existing [GoogleDriveBridgeClient].
+ * Resolves/creates `instructions-inbox` under Agent Bridge and uploads audio + metadata JSON.
+ */
+class DriveInstructionsUploadTarget(
+    private val driveClient: GoogleDriveBridgeClient,
+    private val bridgeFolderId: String = KoalaSyncConstants.AGENT_BRIDGE_FOLDER_ID,
+    private val inboxFolderName: String = KoalaSyncConstants.INSTRUCTIONS_INBOX_FOLDER_NAME
+) : InstructionsUploadTarget {
+
+    override suspend fun resolveInboxFolderId(): String =
+        driveClient.findOrCreateFolder(name = inboxFolderName, parentId = bridgeFolderId).id
+
+    override suspend fun uploadFile(parentId: String, fileName: String, mimeType: String, file: File): String =
+        driveClient.uploadFile(parentId = parentId, fileName = fileName, mimeType = mimeType, file = file)
+
+    override suspend fun uploadText(parentId: String, fileName: String, mimeType: String, content: String): String =
+        driveClient.uploadText(parentId = parentId, fileName = fileName, mimeType = mimeType, content = content)
+}
