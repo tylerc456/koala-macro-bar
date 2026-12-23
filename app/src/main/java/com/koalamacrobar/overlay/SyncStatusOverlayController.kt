@@ -99,7 +99,12 @@ class SyncStatusOverlayController(
             actionButton?.visibility = View.GONE
         }
 
-        scheduleAutoDismiss(if (hasItemFailures) ERROR_DISMISS_MS else SUCCESS_DISMISS_MS)
+        val dismissDelayMs = when {
+            hasItemFailures -> ERROR_DISMISS_MS
+            summary.contains('\n') -> DETAILED_SUCCESS_DISMISS_MS
+            else -> SUCCESS_DISMISS_MS
+        }
+        scheduleAutoDismiss(dismissDelayMs)
     }
 
     fun showBlocked(
@@ -269,6 +274,7 @@ class SyncStatusOverlayController(
 
     companion object {
         const val SUCCESS_DISMISS_MS = 5_000L
+        const val DETAILED_SUCCESS_DISMISS_MS = 8_000L
         const val ERROR_DISMISS_MS = 8_000L
         const val CONFIRM_DISMISS_MS = 15_000L
     }

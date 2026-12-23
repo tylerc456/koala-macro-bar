@@ -22,6 +22,7 @@ object KoalaSyncJson {
                     put("localSize", r.localSize)
                     putOpt("localLastModified", r.localLastModified)
                     put("syncedAtMs", r.syncedAtMs)
+                    putOpt("nonInstructionContentHash", r.nonInstructionContentHash)
                 }
             )
         }
@@ -50,7 +51,8 @@ object KoalaSyncJson {
                     } else {
                         null
                     },
-                    syncedAtMs = o.optLong("syncedAtMs", 0L)
+                    syncedAtMs = o.optLong("syncedAtMs", 0L),
+                    nonInstructionContentHash = o.optStringOrNull("nonInstructionContentHash")
                 )
             }.getOrNull()
             if (record != null) out += record

@@ -43,7 +43,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
                 android:ellipsize="end"
-                android:maxLines="4"
+                android:maxLines="10"
                 android:text="Syncing songs from Drive…"
                 android:textColor="#CBD5E1"
                 android:textSize="11sp" />

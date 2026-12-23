@@ -490,3 +490,9 @@ Long-press the floating pad in any state to open the non-focusable overlay menu 
    - [ ] Tap **Write Halo bg.png** in Macro Bar app -> verify `bg.png` written cleanly to Koala root.
    - [ ] Record audio directly onto unnamed Bank A pad 0 in a test `.koala` song -> run sync -> verify audio is extracted and uploaded to `instructions-inbox`.
 
+### Canonical Song Hot-Swap Overwrite (`fix/canonical-hot-swap`)
+- Tracked Mark-published canonical songs (downloaded from Agent Bridge) are replaced in place even if modified locally, **after** uploading `INSTRUCTIONS` pad audio (upload-first ordering).
+- Local edits beyond the `INSTRUCTIONS` pad (or un-uploaded `INSTRUCTIONS` audio if upload fails) are preserved in a timestamped backup `<Song>-backup-YYYYMMDD-HHMM.koala` in Koala's `songs` folder and reported in the sync status overlay.
+- Foreign songs not tracked as Mark-published are never overwritten, Drive duplicate filenames pick the newest `modifiedTime` and ignore older copies, and the status overlay lists per-song outcomes and reasons with no silent skips.
+- See [docs/canonical-hot-swap.md](docs/canonical-hot-swap.md) for the documented pad preservation design choice and full manual verification checklist without deleting the song in Koala's LOAD menu.
+

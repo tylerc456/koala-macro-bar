@@ -547,6 +547,7 @@ class KoalaInstructionsUploader(
             val name = entry.name
             if (name.isBlank() || name.startsWith(".")) return false
             if (name.endsWith(KoalaSyncConstants.PARTIAL_SUFFIX, ignoreCase = true)) return false
+            if (KoalaSyncConstants.isBackupSongName(name)) return false
             if (!name.endsWith(KoalaSyncConstants.SONG_EXTENSION, ignoreCase = true)) return false
             return name.length > KoalaSyncConstants.SONG_EXTENSION.length
         }

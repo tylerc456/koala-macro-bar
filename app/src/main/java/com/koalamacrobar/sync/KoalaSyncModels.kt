@@ -11,6 +11,13 @@ object KoalaSyncConstants {
     const val SONGS_FOLDER_NAME = "songs"
     const val PROBE_FILE_NAME = ".macrobar-probe"
     const val PARTIAL_SUFFIX = ".partial"
+    const val BACKUP_INFIX = "-backup-"
+
+    private val BACKUP_FILE_REGEX =
+        Regex("""-backup-\d{8}-\d{4}(?:\d{2})?(?:-\d+)?\.koala$""", RegexOption.IGNORE_CASE)
+
+    /** True if [fileName] is a timestamped backup snapshot created by Macro Bar. */
+    fun isBackupSongName(fileName: String): Boolean = BACKUP_FILE_REGEX.containsMatchIn(fileName)
 
     /** Drive subfolder under Agent Bridge where INSTRUCTIONS pad audio + metadata are uploaded. */
     const val INSTRUCTIONS_INBOX_FOLDER_NAME = "instructions-inbox"
@@ -101,8 +108,11 @@ interface KoalaSongSource {
 }
 
 /**
- * A song Macro Bar itself wrote into Koala's songs folder. Ownership of a local file is only
- * assumed when its name, document ID, and size (and last-modified, when reported) still match.
+ * A song Macro Bar itself wrote into Koala's songs folder (tracked as Mark-published canonical).
+ *
+ * [nonInstructionContentHash] fingerprints everything in the `.koala` archive except the
+ * `INSTRUCTIONS` pad + its audio so canonical hot-swap can detect local edits beyond the
+ * `INSTRUCTIONS` pad and preserve them in a timestamped backup before replacing in place.
  */
 data class SyncedSongRecord(
     val folderKey: String,
@@ -115,7 +125,8 @@ data class SyncedSongRecord(
     val driveSize: Long,
     val localSize: Long,
     val localLastModified: Long?,
-    val syncedAtMs: Long
+    val syncedAtMs: Long,
+    val nonInstructionContentHash: String? = null
 )
 
 enum class SyncOutcome {
@@ -130,7 +141,8 @@ data class SyncItemResult(
     val name: String,
     val outcome: SyncOutcome,
     val detail: String,
-    val driveModifiedTime: String? = null
+    val driveModifiedTime: String? = null,
+    val backupFileName: String? = null
 )
 
 enum class InstructionUploadOutcome {

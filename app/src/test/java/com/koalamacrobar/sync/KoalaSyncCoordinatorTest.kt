@@ -122,7 +122,8 @@ class KoalaSyncCoordinatorTest {
         assertNull(coordinator.uiState.value.progressDetail)
         assertEquals(1, events.size)
         val completed = events.single() as KoalaSyncOutcomeEvent.Completed
-        assertEquals("Synced: 1 downloaded, 1 already synced, 0 skipped", completed.overlaySummary)
+        assertTrue(completed.overlaySummary.startsWith("Synced: 1 downloaded, 1 already synced, 0 skipped\n"))
+        assertTrue(completed.overlaySummary.contains("• downloaded New.koala: new, 10 KB"))
         assertFalse(completed.hasItemFailures)
 
         // Next sync after completion is allowed again.
@@ -271,10 +272,12 @@ class KoalaSyncCoordinatorTest {
 
         val completed = events.single() as KoalaSyncOutcomeEvent.Completed
         assertTrue(completed.hasItemFailures)
-        assertEquals(
-            "Synced: 1 downloaded, 0 already synced, 1 skipped, 1 failed",
-            completed.overlaySummary
+        assertTrue(
+            completed.overlaySummary.startsWith("Synced: 1 downloaded, 0 already synced, 1 skipped, 1 failed\n")
         )
+        assertTrue(completed.overlaySummary.contains("• failed C.koala: timeout"))
+        assertTrue(completed.overlaySummary.contains("• skipped B.koala: exists"))
+        assertTrue(completed.overlaySummary.contains("• downloaded A.koala: new"))
         collectJob.cancel()
     }
 
@@ -306,10 +309,11 @@ class KoalaSyncCoordinatorTest {
 
         val completed = events.single() as KoalaSyncOutcomeEvent.Completed
         assertTrue(completed.hasItemFailures)
-        assertEquals(
-            "Synced: 1 downloaded, 0 already synced, 0 skipped, upload error",
-            completed.overlaySummary
+        assertTrue(
+            completed.overlaySummary.startsWith("Synced: 1 downloaded, 0 already synced, 0 skipped, upload error\n")
         )
+        assertTrue(completed.overlaySummary.contains("• downloaded A.koala: new"))
+        assertTrue(completed.overlaySummary.contains("• upload error: Drive upload blocked (HTTP 403)"))
         collectJob.cancel()
     }
 }
