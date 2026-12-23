@@ -85,4 +85,36 @@ class RelayClientTest {
             )
         }
     }
+
+    @Test
+    fun uploadRequestEscapesNonAsciiMetadataSoHeaderIsLegal() {
+        val bundle = File(tempFolder.newFolder("na"), "bundle.zip").apply { writeBytes(byteArrayOf(1)) }
+        val request = RelayClient.buildUploadRequest(
+            config = RelayConfig("https://relay.example.com", "phone-secret"),
+            bundleFile = bundle,
+            metadataJson = "{\"publish_back_as\":\"Café ♪.koala\"}"
+        )
+        val meta = request.header("x-meta")!!
+        assertTrue(meta.all { it.code in 0x20..0x7e })
+        assertEquals("Café ♪.koala", org.json.JSONObject(meta).getString("publish_back_as"))
+    }
+
+    @Test
+    fun configToStringRedactsToken() {
+        val text = RelayConfig("https://relay.example.com", "phone-secret").toString()
+        assertTrue(!text.contains("phone-secret"))
+    }
+
+    @Test
+    fun validationAcceptsMixedCaseHttpsAndRejectsPlainHttp() {
+        assertNull(RelayConfig.validate("HTTPS://relay.example.com", "tok"))
+        assertNull(RelayConfig.validate("Https://relay.example.com/", "tok"))
+        assertNotNull(RelayConfig.validate("ftp://relay.example.com", "tok"))
+    }
+
+    @Test
+    fun defaultClientDoesNotFollowRedirects() {
+        val client = RelayClient.defaultHttpClient()
+        assertTrue(!client.followRedirects && !client.followSslRedirects)
+    }
 }

@@ -791,6 +791,7 @@
                     android:layout_weight="1"
                     android:background="#020617"
                     android:hint="Phone token (stored encrypted)"
+                    android:importantForAutofill="no"
                     android:inputType="textPassword"
                     android:paddingHorizontal="10dp"
                     android:singleLine="true"

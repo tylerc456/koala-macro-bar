@@ -14,6 +14,9 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 data class RelayConfig(val baseUrl: String, val phoneToken: String) {
+    /** Never include the bearer token in logs / string templates. */
+    override fun toString(): String = "RelayConfig(baseUrl=$baseUrl, phoneToken=<redacted>)"
+
     val isUsable: Boolean get() = validate(baseUrl, phoneToken) == null
     fun normalizedBaseUrl(): String = baseUrl.trim().trimEnd('/')
 
@@ -27,7 +30,7 @@ data class RelayConfig(val baseUrl: String, val phoneToken: String) {
             if (!url.startsWith("https://", ignoreCase = true)) {
                 return "Relay URL must start with https://"
             }
-            val host = url.removePrefix("https://").removePrefix("HTTPS://")
+            val host = url.substring("https://".length)
                 .substringBefore('/').substringBefore(':')
             if (host.isBlank() || !host.contains('.')) return "Relay URL host looks invalid."
             if (phoneToken.isBlank()) return "Relay phone token is empty."
@@ -99,11 +102,16 @@ class RelayClient(
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
             .callTimeout(90, TimeUnit.SECONDS)
+            // Never follow redirects: a redirect to http:// would resend the bearer token in clear.
+            .followRedirects(false)
+            .followSslRedirects(false)
             .build()
 
         fun buildUploadRequest(config: RelayConfig, bundleFile: File, metadataJson: String): Request {
             // x-meta is a header: collapse whitespace so pretty-printed JSON stays legal.
-            val metaHeader = JSONObject(metadataJson).toString()
+            // Non-ASCII (e.g. song names) is JSON-unicode-escaped: raw chars make OkHttp reject the header
+            // and would silently force the Drive fallback.
+            val metaHeader = asciiHeaderSafe(JSONObject(metadataJson).toString())
             return Request.Builder()
                 .url("${config.normalizedBaseUrl()}/bundles")
                 .header("Authorization", "Bearer ${config.phoneToken}")
@@ -111,6 +119,12 @@ class RelayClient(
                 .header("User-Agent", "KoalaMacroBar-Android")
                 .post(bundleFile.asRequestBody("application/zip".toMediaType()))
                 .build()
+        }
+
+        internal fun asciiHeaderSafe(value: String): String = buildString {
+            for (c in value) {
+                if (c.code in 0x20..0x7e) append(c) else append("\\u%04x".format(c.code))
+            }
         }
 
         fun buildResultRequest(config: RelayConfig, bundleId: String): Request =

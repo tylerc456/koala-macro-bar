@@ -563,7 +563,7 @@ class InstructionsPadController(
         workingPollJob = scope.launch {
             while (isWaitingForMark()) {
                 sleepFn(
-                    if (workingRelayBundleId != null) {
+                    if (workingRelayBundleId != null && relayResultChecker != null) {
                         InstructionsPadConstants.RELAY_POLL_INTERVAL_MS
                     } else {
                         pollIntervalMs
@@ -759,14 +759,14 @@ class InstructionsPadController(
                 is PadReadySyncOutcome.Succeeded -> {
                     workingBaseline = null
                     workingSessionId = null
-        workingRelayBundleId = null
+                    workingRelayBundleId = null
                     onStatusLog("Pad ready sync+reload complete: ${outcome.summary}")
                     _state.value = InstructionsPadState.Idle
                 }
                 is PadReadySyncOutcome.NeedsUserConfirmation -> {
                     workingBaseline = null
                     workingSessionId = null
-        workingRelayBundleId = null
+                    workingRelayBundleId = null
                     onStatusLog("Pad reload awaiting user confirmation: ${outcome.detail}")
                     _state.value = InstructionsPadState.Idle
                 }
