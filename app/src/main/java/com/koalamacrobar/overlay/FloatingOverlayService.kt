@@ -585,6 +585,7 @@ class FloatingOverlayService : Service() {
             onSyncNow = { handleSyncButtonClick(forceReload = false) },
             onAskVoice = { handleAskButtonClick() },
             onExplore = { handleExploreToggleFromMenu() },
+            onLayoutCleanup = { ensureInstructionsPadController().startLayoutCleanup() },
             onStop = { handleGlobalStop() },
             onToggleAutoReload = { toggleAutoReloadSetting() },
             onToggleTransparency = { toggleIdleTransparencySetting() },
