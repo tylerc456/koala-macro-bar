@@ -138,6 +138,8 @@ class FloatingOverlayService : Service() {
     private var voiceAskCoordinator: VoiceAskCoordinator? = null
     private var voiceAskStateJob: Job? = null
     private var approvalPollJob: Job? = null
+    private var padLockJob: Job? = null
+    private var padHiddenByLock: Boolean = false
     private var cachedExploreFolderId: String? = null
 
     private enum class GlowMode { NONE, IDLE, RECORDING, WORKING, READY }
@@ -735,6 +737,17 @@ class FloatingOverlayService : Service() {
         }
 
         serviceScope.launch {
+            MacroExecutionBridge.foregroundPackage.collect { pkg ->
+                // Debounce app-switch flicker (recents, dialogs) before hiding/showing.
+                padLockJob?.cancel()
+                padLockJob = serviceScope.launch {
+                    delay(PAD_LOCK_DEBOUNCE_MS)
+                    applyPadLockVisibility(pkg)
+                }
+            }
+        }
+
+        serviceScope.launch {
             MacroExecutionBridge.koalaForegroundEvents.collect {
                 instructionsPadController?.onKoalaForegrounded()
             }
@@ -973,7 +986,38 @@ class FloatingOverlayService : Service() {
     }
 
     private fun setPadTemporarilyHidden(hidden: Boolean) {
-        rootView?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+        rootView?.visibility = if (hidden || padHiddenByLock) View.INVISIBLE else View.VISIBLE
+    }
+
+    /** Koala-locked pad: hide outside Koala, reappear on return (debounced by caller). */
+    private fun applyPadLockVisibility(foregroundPackage: String?) {
+        val state = instructionsPadController?.state?.value ?: InstructionsPadState.Idle
+        val show = PadVisibilityPolicy.shouldShow(
+            lockToKoala = padPrefs.lockPadToKoala,
+            foregroundPackage = foregroundPackage,
+            state = state
+        )
+        padHiddenByLock = !show
+        if (!isAutoReloading) {
+            rootView?.visibility = if (show) View.VISIBLE else View.INVISIBLE
+        }
+        if (!show) padMenuController?.dismiss()
+    }
+
+    /** Bring Koala forward so READY reload works even if tapped from another app/screen. */
+    private suspend fun ensureKoalaForeground(timeoutMs: Long = 3_000L): Boolean {
+        if (MacroExecutionBridge.isKoalaForeground()) return true
+        val launch = packageManager.getLaunchIntentForPackage(
+            com.koalamacrobar.sync.KoalaReloadConstants.KOALA_PACKAGE_NAME
+        ) ?: return false
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { startActivity(launch) }.getOrElse { return false }
+        var waited = 0L
+        while (waited <= timeoutMs) {
+            delay(150L); waited += 150L
+            if (MacroExecutionBridge.isKoalaForeground()) return true
+        }
+        return MacroExecutionBridge.isKoalaForeground()
     }
 
     // ---- Pad sync & reload bridges ------------------------------------------------------
@@ -1076,6 +1120,7 @@ class FloatingOverlayService : Service() {
         val conflictingAutomation = voiceAskCoordinator?.isActive == true ||
             MacroExecutionBridge.runState.value is MacroRunState.Running
 
+        ensureKoalaForeground()
         val decision = KoalaAutoReloadPlanner.decide(
             report = completedEvent.report,
             autoReloadEnabled = koalaSyncPrefs.autoReloadAfterSync,
@@ -1089,6 +1134,15 @@ class FloatingOverlayService : Service() {
         val openSyncLog = { openDashboard(MainActivity.SECTION_KOALA_SYNC) }
         return when (decision) {
             is AutoReloadDecision.Skip -> {
+                if (decision.reason == com.koalamacrobar.sync.AutoReloadSkipReason.KOALA_NOT_FOREGROUND ||
+                    decision.reason == com.koalamacrobar.sync.AutoReloadSkipReason.ACCESSIBILITY_NOT_CONNECTED
+                ) {
+                    return PadReadySyncOutcome.Failed(
+                        message = "Sync done, reload failed (step=foreground): ${decision.detail}. " +
+                            "Open Koala and tap the pad again, or load the song manually.",
+                        isReloadOnlyFailure = true
+                    )
+                }
                 if (calibrationController?.isShowing != true) {
                     syncStatusController?.showResult(
                         summary = completedEvent.overlaySummary,
@@ -1712,6 +1766,7 @@ class FloatingOverlayService : Service() {
         private const val EXTRA_PERMANENTLY_DENIED = "extra_permanently_denied"
 
         private const val APPROVAL_POLL_INTERVAL_MS = 10_000L
+        private const val PAD_LOCK_DEBOUNCE_MS = 400L
         private const val CHANNEL_ID = "koala_macro_bar_overlay"
         private const val NOTIFICATION_ID = 1042
 

@@ -41,6 +41,22 @@ class KoalaSongReloadRunner(
         report: SyncReport,
         onProgress: (String) -> Unit = {}
     ): KoalaReloadResult {
+        val first = reloadAttempt(plan, report, onProgress)
+        if (first !is KoalaReloadResult.Failed) return first
+        // One full retry: transient screen state (editor/mixer/dialog) is the common cause.
+        log("Auto-reload retrying once after failure: ${first.reason}")
+        delayFn(timeouts.scrollSettleMs)
+        val second = reloadAttempt(plan, report, onProgress)
+        return if (second is KoalaReloadResult.Failed) {
+            second.copy(reason = "${second.reason} (after 1 retry; first: ${first.reason})")
+        } else second
+    }
+
+    private suspend fun reloadAttempt(
+        plan: AutoReloadPlan,
+        report: SyncReport,
+        onProgress: (String) -> Unit = {}
+    ): KoalaReloadResult {
         if (!driver.isConnected()) {
             return fail(plan, "accessibility service disconnected before reload")
         }
@@ -63,6 +79,17 @@ class KoalaSongReloadRunner(
             val initialSnapshot = driver.captureUiSnapshot()
             if (initialSnapshot != null) {
                 currentKoalaSong = extractCurrentSongName(initialSnapshot) ?: currentKoalaSong
+            }
+
+            // Step 0: normalize screen. From SAMPLE/PERFORM editors the hamburger may be
+            // covered/absent; SEQUENCE tab is the known layout with hamburger top-right.
+            if (initialSnapshot != null && !isLoadSongModalVisible(initialSnapshot) &&
+                findLoadMenuNode(initialSnapshot) == null && findHamburgerNode(initialSnapshot) == null
+            ) {
+                findTabNode(initialSnapshot, "sequence")?.let { tab ->
+                    log("Auto-reload: normalizing to SEQUENCE tab before hamburger")
+                    if (tapNode(tab)) delayFn(timeouts.scrollSettleMs)
+                }
             }
 
             // Step 1 & 2: Ensure LOAD SONG modal is open.
@@ -89,7 +116,7 @@ class KoalaSongReloadRunner(
                         return fail(plan, "screen bounds unavailable for hamburger tap")
                     }
                     if (!tappedHamburger) {
-                        return fail(plan, "hamburger tap gesture was cancelled")
+                        return fail(plan, "step=hamburger-menu: tap gesture was cancelled")
                     }
 
                     // Wait for LOAD menu item by accessibility node text.
@@ -140,7 +167,7 @@ class KoalaSongReloadRunner(
                                 val menuItemsVisible = lastSnap != null && hasHamburgerMenuItems(lastSnap)
                                 return failWithCleanup(
                                     plan = plan,
-                                    reason = "timed out waiting for LOAD menu item",
+                                    reason = "step=hamburger-menu: timed out waiting for LOAD menu item",
                                     dismissMenu = menuItemsVisible,
                                     dismissLoadSong = false
                                 )
@@ -220,7 +247,7 @@ class KoalaSongReloadRunner(
                 }
                 return failWithCleanup(
                     plan = plan,
-                    reason = reason,
+                    reason = "step=load-list: $reason",
                     dismissMenu = false,
                     dismissLoadSong = confirmedLoadSongOpen,
                     snapshotForDismiss = lastListSnapshot
@@ -484,6 +511,9 @@ class KoalaSongReloadRunner(
                 label != null && label in HAMBURGER_LABELS
             }
         }
+
+        internal fun findTabNode(snapshot: UiTreeSnapshot, label: String): UiNodeSnapshot? =
+            snapshot.nodes.firstOrNull { it.bounds.isValid && matchesExactLabel(it, label) }
 
         internal fun findLoadMenuNode(snapshot: UiTreeSnapshot): UiNodeSnapshot? {
             return snapshot.nodes.firstOrNull { node ->

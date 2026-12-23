@@ -99,6 +99,19 @@ class DriveAuthManager(
 
     override fun getSignedInEmail(): String? = getLastSignedInAccount()?.email
 
+    /** Scope URIs Google Sign-In reports as granted for the signed-in account. */
+    fun grantedScopeUris(): List<String> =
+        getLastSignedInAccount()?.grantedScopes?.map { it.scopeUri }?.sorted().orEmpty()
+
+    /**
+     * Drops any cached Gmail token (possibly minted before gmail.send consent) and
+     * mints a fresh one, so dashboard "Authorize" actually re-checks consent.
+     */
+    suspend fun forceRefreshGmailSendToken(): String {
+        runCatching { invalidateGmailToken(getGmailSendAccessToken()) }
+        return getGmailSendAccessToken()
+    }
+
     fun parseSignInResult(data: Intent?): Result<GoogleSignInAccount> {
         return try {
             val task = GoogleSignIn.getSignedInAccountFromIntent(data)

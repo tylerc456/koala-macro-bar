@@ -61,6 +61,27 @@ interface EmailWakePingSender {
     suspend fun sendWakePing(payload: EmailWakePingPayload): WakePingOutcome
 }
 
+enum class GmailErrorReason {
+    INSUFFICIENT_SCOPE, API_NOT_ENABLED, RATE_LIMITED, UNAUTHORIZED, OTHER;
+
+    companion object {
+        fun parse(statusCode: Int, body: String): GmailErrorReason {
+            val lower = body.lowercase(Locale.US)
+            return when {
+                statusCode == 401 -> UNAUTHORIZED
+                lower.contains("access_not_configured") || lower.contains("service_disabled") ||
+                    lower.contains("has not been used") || lower.contains("api has not been enabled") ->
+                    API_NOT_ENABLED
+                lower.contains("insufficient") || lower.contains("access_token_scope_insufficient") ||
+                    lower.contains("insufficientpermissions") -> INSUFFICIENT_SCOPE
+                lower.contains("ratelimit") || lower.contains("rate_limit") ||
+                    lower.contains("quota") -> RATE_LIMITED
+                else -> OTHER
+            }
+        }
+    }
+}
+
 class GmailHttpException(
     val statusCode: Int,
     val responseBody: String
@@ -80,7 +101,12 @@ class GmailHttpException(
         }
 
     val isRetryable: Boolean
-        get() = statusCode == 408 || statusCode == 429 || statusCode in 500..599
+        get() = statusCode == 408 || statusCode == 429 || statusCode in 500..599 ||
+            (statusCode == 403 && reason == GmailErrorReason.RATE_LIMITED)
+
+    /** Parsed Gmail API error reason; distinguishes stale-scope 403 from API-disabled 403. */
+    val reason: GmailErrorReason
+        get() = GmailErrorReason.parse(statusCode, responseBody)
 }
 
 /**
@@ -227,10 +253,18 @@ class GoogleGmailWakePingClient(
                 )
             } catch (e: GmailHttpException) {
                 lastIsAuthError = e.isAuthError
-                lastErrorMessage = if (e.isAuthError) {
-                    "Gmail send not authorized (HTTP ${e.statusCode}). Authorize Gmail Send in the dashboard."
-                } else {
-                    e.message ?: "Gmail API HTTP ${e.statusCode}"
+                lastErrorMessage = when (e.reason) {
+                    GmailErrorReason.API_NOT_ENABLED ->
+                        "Gmail API is not enabled for this app's Google Cloud project (HTTP 403). " +
+                            "Consent alone cannot fix this; enable the Gmail API in Google Cloud Console."
+                    GmailErrorReason.INSUFFICIENT_SCOPE ->
+                        "Gmail send scope missing from access token (HTTP 403) even after token refresh. " +
+                            "Tap Authorize Gmail Send in the dashboard to re-consent."
+                    else -> if (e.isAuthError) {
+                        "Gmail send not authorized (HTTP ${e.statusCode}). Authorize Gmail Send in the dashboard."
+                    } else {
+                        e.message ?: "Gmail API HTTP ${e.statusCode}"
+                    }
                 }
                 if (e.isAuthError || !e.isRetryable || attempt >= totalAttempts) {
                     return WakePingOutcome.Failed(
@@ -278,7 +312,11 @@ class GoogleGmailWakePingClient(
         if (first.isSuccess) return first.getOrThrow()
 
         val error = first.exceptionOrNull()
-        if (error is GmailHttpException && error.statusCode == 401) {
+        // 401, or 403 insufficient-scope from a token cached before gmail.send consent
+        // was granted: drop the cached token and retry once with a freshly minted one.
+        if (error is GmailHttpException &&
+            (error.statusCode == 401 || error.reason == GmailErrorReason.INSUFFICIENT_SCOPE)
+        ) {
             tokenProvider.invalidateGmailToken(token)
             val refreshed = tokenProvider.getGmailSendAccessToken()
             return postJson(sendUrl, refreshed, requestJson).getOrThrow()

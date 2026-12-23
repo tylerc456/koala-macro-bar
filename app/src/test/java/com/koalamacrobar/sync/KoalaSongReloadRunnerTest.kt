@@ -341,8 +341,8 @@ class KoalaSongReloadRunnerTest {
             KoalaReloadConstants.RELOAD_FAILED_OVERLAY_MESSAGE,
             (result as KoalaReloadResult.Failed).overlayMessage
         )
-        // Only hamburger + LOAD fallback attempted; ZERO blind song row taps or blind Back presses.
-        assertEquals(2, driver.taps.size)
+        // Hamburger + LOAD fallback per attempt, retried once; ZERO blind song row taps.
+        assertEquals(4, driver.taps.size)
         assertEquals(0, driver.backCount)
     }
 

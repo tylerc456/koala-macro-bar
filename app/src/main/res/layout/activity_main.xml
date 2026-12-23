@@ -733,6 +733,16 @@
                 android:textColor="#CBD5E1"
                 android:textSize="11.5sp" />
 
+            <CheckBox
+                android:id="@+id/cbLockPadToKoala"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:checked="true"
+                android:text="Lock floating pad to Koala (hide in other apps)"
+                android:textColor="#CBD5E1"
+                android:textSize="11.5sp" />
+
             <!-- Gmail Wake Ping Subsection -->
             <CheckBox
                 android:id="@+id/cbEmailWakePingEnabled"
