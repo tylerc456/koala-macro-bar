@@ -27,18 +27,19 @@ class DriveAuthException(
 ) : Exception(message, cause)
 
 /**
- * Manages Google Sign-In and OAuth2 bearer tokens for the Google Drive REST API,
- * scoped as narrowly as possible (`drive.file`, plus optional `drive.readonly`
- * when reading external agent action files and pre-existing folders).
+ * Manages Google Sign-In and OAuth2 bearer tokens for the Google Drive REST API and
+ * narrow Gmail wake-ping sending (`gmail.send`), scoped as narrowly as possible
+ * (`drive.file`, optional `drive.readonly`, and optional `gmail.send` for wake pings).
  */
 @Suppress("DEPRECATION")
 class DriveAuthManager(
     context: Context,
     private val prefs: ExplorePreferences = ExplorePreferences(context)
-) : DriveTokenProvider {
+) : DriveTokenProvider, GmailTokenProvider {
 
     private val appContext = context.applicationContext
 
+    /** Core Google Drive scopes required for Explore Mode and Koala Sync. */
     fun requestedScopes(): List<Scope> = buildList {
         add(Scope(ExploreConstants.DRIVE_FILE_SCOPE))
         if (prefs.includeReadOnlyScope) {
@@ -46,8 +47,16 @@ class DriveAuthManager(
         }
     }
 
-    fun getSignInClient(): GoogleSignInClient {
-        val scopes = requestedScopes()
+    /** Scopes requested during interactive Google Sign-In (Drive + optional `gmail.send`). */
+    fun signInScopes(includeGmailSend: Boolean = prefs.emailWakePingEnabled): List<Scope> = buildList {
+        addAll(requestedScopes())
+        if (includeGmailSend) {
+            add(Scope(ExploreConstants.GMAIL_SEND_SCOPE))
+        }
+    }
+
+    fun getSignInClient(includeGmailSend: Boolean = prefs.emailWakePingEnabled): GoogleSignInClient {
+        val scopes = signInScopes(includeGmailSend = includeGmailSend)
         val builder = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
             .requestEmail()
         if (scopes.isNotEmpty()) {
@@ -56,7 +65,11 @@ class DriveAuthManager(
         return GoogleSignIn.getClient(appContext, builder.build())
     }
 
-    fun getSignInIntent(): Intent = getSignInClient().signInIntent
+    fun getSignInIntent(includeGmailSend: Boolean = prefs.emailWakePingEnabled): Intent =
+        getSignInClient(includeGmailSend = includeGmailSend).signInIntent
+
+    fun getGmailConsentSignInIntent(): Intent =
+        getSignInClient(includeGmailSend = true).signInIntent
 
     fun getLastSignedInAccount(): GoogleSignInAccount? =
         GoogleSignIn.getLastSignedInAccount(appContext)
@@ -72,7 +85,19 @@ class DriveAuthManager(
         return GoogleSignIn.hasPermissions(account, Scope(ExploreConstants.DRIVE_READONLY_SCOPE))
     }
 
-    fun getSignedInEmail(): String? = getLastSignedInAccount()?.email
+    override fun hasGmailSendScope(): Boolean {
+        val account = getLastSignedInAccount() ?: return false
+        if (GoogleSignIn.hasPermissions(account, Scope(ExploreConstants.GMAIL_SEND_SCOPE))) {
+            return true
+        }
+        val verifiedEmail = prefs.gmailConsentVerifiedEmail
+        val currentEmail = account.email
+        return !verifiedEmail.isNullOrBlank() &&
+            !currentEmail.isNullOrBlank() &&
+            verifiedEmail.equals(currentEmail, ignoreCase = true)
+    }
+
+    override fun getSignedInEmail(): String? = getLastSignedInAccount()?.email
 
     fun parseSignInResult(data: Intent?): Result<GoogleSignInAccount> {
         return try {
@@ -96,6 +121,7 @@ class DriveAuthManager(
     }
 
     suspend fun signOut(): Result<Unit> = suspendCancellableCoroutine { cont ->
+        prefs.gmailConsentVerifiedEmail = null
         getSignInClient().signOut().addOnCompleteListener { task ->
             if (!cont.isActive) return@addOnCompleteListener
             if (task.isSuccessful) {
@@ -134,6 +160,39 @@ class DriveAuthManager(
     }
 
     override suspend fun invalidateToken(token: String) = withContext(Dispatchers.IO) {
+        runCatching {
+            GoogleAuthUtil.clearToken(appContext, token)
+        }
+        Unit
+    }
+
+    override suspend fun getGmailSendAccessToken(): String = withContext(Dispatchers.IO) {
+        val signInAccount = getLastSignedInAccount()
+            ?: throw DriveAuthException("Not signed in to Google. Sign in from the dashboard first.")
+        val androidAccount = signInAccount.account
+            ?: throw DriveAuthException("Google account is missing Android Account credentials. Sign in again.")
+
+        val scopeString = "oauth2:${ExploreConstants.GMAIL_SEND_SCOPE}"
+        try {
+            val token = GoogleAuthUtil.getToken(appContext, androidAccount, scopeString)
+            signInAccount.email?.let { prefs.gmailConsentVerifiedEmail = it }
+            token
+        } catch (e: UserRecoverableAuthException) {
+            prefs.gmailConsentVerifiedEmail = null
+            throw DriveAuthException(
+                "Gmail send authorization needed. Open Koala Macro Bar dashboard and tap Authorize Gmail Send.",
+                recoveryIntent = e.intent,
+                cause = e
+            )
+        } catch (e: Exception) {
+            throw DriveAuthException(
+                "Unable to obtain Gmail send access token: ${e.message}",
+                cause = e
+            )
+        }
+    }
+
+    override suspend fun invalidateGmailToken(token: String) = withContext(Dispatchers.IO) {
         runCatching {
             GoogleAuthUtil.clearToken(appContext, token)
         }

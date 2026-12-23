@@ -1,5 +1,6 @@
 package com.koalamacrobar.overlay
 
+import com.koalamacrobar.explore.EmailWakePingPayload
 import com.koalamacrobar.explore.VoiceAskConstants
 import com.koalamacrobar.explore.VoiceAskRecording
 import com.koalamacrobar.explore.VoiceAskUploadResult
@@ -113,7 +114,8 @@ enum class PadErrorKind {
     SYNC_FAILED,
     RECORDING_FAILED,
     UPLOAD_FAILED,
-    RELOAD_FAILED
+    RELOAD_FAILED,
+    WAKE_PING_FAILED
 }
 
 enum class PadRetryAction {
@@ -121,6 +123,7 @@ enum class PadRetryAction {
     START_RECORDING,
     UPLOAD_RECORDING,
     READY_SYNC,
+    RETRY_WAKE_PING,
     OPEN_MIC_PERMISSION,
     OPEN_DRIVE_SETUP,
     OPEN_SYNC_SETUP
@@ -136,13 +139,16 @@ data class InstructionsPadUploadState(
     val inboxFolderId: String? = null,
     val inboxBaseName: String? = null,
     val inboxAudioFileName: String? = null,
+    val inboxAudioFileId: String? = null,
     val inboxAudioUploaded: Boolean = false,
     val inboxMetadataUploaded: Boolean = false
 )
 
 data class InstructionsPadUploadResult(
     val voiceAskResult: VoiceAskUploadResult,
-    val inboxAudioFileName: String?
+    val inboxAudioFileName: String?,
+    val inboxAudioFileId: String? = null,
+    val uploadedAtIso: String? = null
 )
 
 sealed interface InstructionsPadUploadOutcome {
@@ -231,7 +237,9 @@ sealed interface InstructionsPadState {
         val kind: PadErrorKind,
         val retryAction: PadRetryAction,
         val savedRecording: VoiceAskRecording? = null,
-        val savedUploadState: InstructionsPadUploadState? = null
+        val savedUploadState: InstructionsPadUploadState? = null,
+        val savedWakePing: EmailWakePingPayload? = null,
+        val uploadStillCounts: Boolean = false
     ) : InstructionsPadState
 }
 

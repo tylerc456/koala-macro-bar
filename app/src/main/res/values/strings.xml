@@ -100,10 +100,19 @@
     <string name="pad_menu_close_pad">Close Floating Pad</string>
 
     <string name="pad_error_title_sync_blocked">Sync Setup Needed</string>
+    <string name="pad_error_title_wake_ping_failed">Wake Ping Failed (Upload OK)</string>
     <string name="pad_error_btn_open_sync_setup">Open Sync Setup</string>
+    <string name="pad_error_btn_retry_ping">Retry Ping</string>
     <string name="pad_error_dismiss">Dismiss</string>
+    <string name="pad_error_continue_waiting">Continue Waiting</string>
     <string name="pad_error_record_anyway">Record Instructions Anyway</string>
     <string name="cd_pad_error_close">Close error detail</string>
+
+    <string name="explore_show_banner_for_pad_checkbox">Show Explore floating banner during INSTRUCTIONS pad sessions (hidden by default; STOP stays in pad long-press menu)</string>
+    <string name="wake_ping_enabled_checkbox">Email wake ping via Gmail API after INSTRUCTIONS pad upload (wakes Mark immediately)</string>
+    <string name="wake_ping_recipient_hint">mark88@muse.ai</string>
+    <string name="btn_authorize_gmail">Authorize Gmail</string>
+    <string name="btn_save_wake_ping_email">Save</string>
 
     <string name="btn_koala_write_halo_bg">Write Halo bg.png</string>
     <string name="btn_koala_writing_halo">Writing bg.png…</string>

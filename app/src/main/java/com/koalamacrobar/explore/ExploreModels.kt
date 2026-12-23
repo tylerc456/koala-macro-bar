@@ -24,6 +24,63 @@ object ExploreConstants {
     // external agent action files (never full drive write/delete access).
     const val DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
     const val DRIVE_READONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
+
+    // Narrow Gmail scope for sending wake-ping emails after INSTRUCTIONS pad uploads.
+    const val GMAIL_SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send"
+}
+
+/** Identifies how an ExploreForegroundService session was initiated. */
+enum class ExploreSessionOrigin(val wireValue: String) {
+    /** User explicitly started Explore Mode from dashboard or pad long-press menu. */
+    EXPLICIT_EXPLORE("explicit_explore"),
+
+    /** User explicitly started Voice ASK from the menu / overlay. */
+    VOICE_ASK("voice_ask"),
+
+    /** User started legacy ASK (which foregrounds Muse). */
+    LEGACY_ASK("legacy_ask"),
+
+    /** Background polling session originated from the floating INSTRUCTIONS pad recording loop. */
+    INSTRUCTIONS_PAD("instructions_pad");
+
+    companion object {
+        fun fromWireValue(value: String?): ExploreSessionOrigin {
+            val normalized = value?.trim()?.lowercase()
+            return entries.firstOrNull { it.wireValue == normalized } ?: EXPLICIT_EXPLORE
+        }
+    }
+}
+
+/**
+ * Pure JVM policy deciding whether the persistent top Explore status banner
+ * ("Exploring - step N - tap STOP to end") should be displayed for a session.
+ *
+ * Sessions originated from the floating INSTRUCTIONS pad suppress the Explore banner by
+ * default because the pad itself already communicates working/ready state and keeps STOP /
+ * STOP EXPLORE accessible in its long-press menu. Explicit Explore and ASK sessions always
+ * show the banner, and users can opt back in via [showBannerForPadSessions].
+ */
+object ExploreBannerPolicy {
+    const val DEFAULT_SHOW_BANNER_FOR_PAD_SESSIONS = false
+
+    fun shouldShowBanner(
+        origin: ExploreSessionOrigin,
+        showBannerForPadSessions: Boolean = DEFAULT_SHOW_BANNER_FOR_PAD_SESSIONS
+    ): Boolean = when (origin) {
+        ExploreSessionOrigin.INSTRUCTIONS_PAD -> showBannerForPadSessions
+        ExploreSessionOrigin.EXPLICIT_EXPLORE,
+        ExploreSessionOrigin.VOICE_ASK,
+        ExploreSessionOrigin.LEGACY_ASK -> true
+    }
+
+    /**
+     * Suppresses noisy "Explore ended / Stopping Explore" toasts when the Explore banner is
+     * suppressed for a pad-originated session so only the pad itself is visible during the loop.
+     */
+    fun shouldShowLifecycleToasts(
+        origin: ExploreSessionOrigin,
+        showBannerForPadSessions: Boolean = DEFAULT_SHOW_BANNER_FOR_PAD_SESSIONS
+    ): Boolean = shouldShowBanner(origin, showBannerForPadSessions)
 }
 
 enum class ExploreActionType(val wireValue: String) {

@@ -1,9 +1,12 @@
 package com.koalamacrobar.overlay
 
 import com.koalamacrobar.explore.DriveFolder
+import com.koalamacrobar.explore.EmailWakePingPayload
+import com.koalamacrobar.explore.EmailWakePingSender
 import com.koalamacrobar.explore.VoiceAskRecording
 import com.koalamacrobar.explore.VoiceAskUploadResult
 import com.koalamacrobar.explore.VoiceRecorder
+import com.koalamacrobar.explore.WakePingOutcome
 import com.koalamacrobar.sync.DriveSongFile
 import com.koalamacrobar.sync.SyncedSongRecord
 import kotlinx.coroutines.CoroutineScope
@@ -435,6 +438,157 @@ class InstructionsPadControllerTest {
     }
 
     @Test
+    fun wakePingFiresAfterUploadWithExpectedMetadataAndSuccessKeepsWorkingState() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val capturedPayloads = mutableListOf<EmailWakePingPayload>()
+        val wakePingSender = object : EmailWakePingSender {
+            override suspend fun sendWakePing(payload: EmailWakePingPayload): WakePingOutcome {
+                capturedPayloads += payload
+                return WakePingOutcome.Sent(
+                    messageId = "msg_1",
+                    recipient = "mark88@muse.ai",
+                    attempts = 1
+                )
+            }
+        }
+
+        val controller = createController(
+            dispatcher = dispatcher,
+            recorder = FakePadRecorder(durationMs = 4_500L),
+            uploader = FakePadUploader(),
+            wakePingSender = wakePingSender,
+            getActiveSongName = { "MarkVMHouse.koala" }
+        )
+
+        controller.onPadTapped()
+        runCurrent()
+        controller.onPadTapped()
+        runCurrent()
+
+        assertTrue("Expected Working after upload + wake ping", controller.state.value is InstructionsPadState.Working)
+        assertEquals(1, capturedPayloads.size)
+        val payload = capturedPayloads.single()
+        assertEquals("inbox_audio_default", payload.driveFileId)
+        assertEquals("instructions-pad-20261223-020000.m4a", payload.driveFileName)
+        assertEquals("2026-12-23T02:00:00Z", payload.timestampIso)
+        assertEquals("MarkVMHouse.koala", payload.songName)
+        assertEquals("2026-12-23-0200", payload.exploreSessionId)
+
+        controller.destroy()
+    }
+
+    @Test
+    fun wakePingFailureShowsPadErrorStateWhileUploadAndDrivePollingStillCount() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var pingCalls = 0
+        var shouldFailPing = true
+        var driveSongs = listOf(song("Track.koala", id = "d1", size = 100, md5 = "aaa"))
+        val syncedRecords = listOf(synced("Track.koala", driveId = "d1", size = 100, md5 = "aaa"))
+        var exploreStarted = 0
+
+        val wakePingSender = object : EmailWakePingSender {
+            override suspend fun sendWakePing(payload: EmailWakePingPayload): WakePingOutcome {
+                pingCalls++
+                return if (shouldFailPing) {
+                    WakePingOutcome.Failed("Network down", isAuthError = false, attempts = 2)
+                } else {
+                    WakePingOutcome.Sent("msg_retry_ok", "mark88@muse.ai", attempts = 1)
+                }
+            }
+        }
+
+        val controller = createController(
+            dispatcher = dispatcher,
+            recorder = FakePadRecorder(),
+            uploader = FakePadUploader(),
+            listDriveSongs = { Result.success(driveSongs) },
+            getSyncedRecords = { syncedRecords },
+            onStartExplorePolling = { exploreStarted++ },
+            wakePingSender = wakePingSender,
+            getActiveSongName = { "Track.koala" },
+            pollIntervalMs = 20_000L
+        )
+
+        // Upload succeeds -> Explore starts -> wake ping fails -> pad shows WAKE_PING_FAILED error
+        controller.onPadTapped()
+        runCurrent()
+        controller.onPadTapped()
+        runCurrent()
+
+        assertEquals(1, exploreStarted)
+        assertEquals(1, pingCalls)
+        val err = controller.state.value as? InstructionsPadState.Error
+        assertTrue("Expected Error state for failed wake ping, got ${controller.state.value}", err != null)
+        assertEquals(PadErrorKind.WAKE_PING_FAILED, err!!.kind)
+        assertEquals(PadRetryAction.RETRY_WAKE_PING, err.retryAction)
+        assertTrue("Upload must still count on wake ping failure", err.uploadStillCounts)
+
+        // Dismissing wake-ping error returns to Working (NOT Idle) so polling continues.
+        controller.dismissError()
+        assertTrue("Dismissing wake ping error must return to Working", controller.state.value is InstructionsPadState.Working)
+
+        // Trigger another failure & test Retry Ping
+        controller.stopAll()
+        controller.onPadTapped()
+        runCurrent()
+        controller.onPadTapped()
+        runCurrent()
+        assertTrue(controller.state.value is InstructionsPadState.Error)
+
+        // Even while showing WAKE_PING_FAILED, Mark updating Drive STILL transitions straight to READY!
+        driveSongs = listOf(song("Track.koala", id = "d1", size = 250, md5 = "bbb"))
+        advanceTimeBy(20_000L)
+        runCurrent()
+        assertTrue(
+            "Drive polling must keep running during WAKE_PING_FAILED and transition to Ready",
+            controller.state.value is InstructionsPadState.Ready
+        )
+
+        // Also verify retryFromError re-sends ping and stays in Working when it succeeds
+        controller.stopAll()
+        driveSongs = listOf(song("Track.koala", id = "d1", size = 100, md5 = "aaa"))
+        controller.onPadTapped()
+        runCurrent()
+        controller.onPadTapped()
+        runCurrent()
+        assertTrue(controller.state.value is InstructionsPadState.Error)
+        shouldFailPing = false
+        controller.retryFromError()
+        runCurrent()
+        assertTrue("Retry ping success should return to Working", controller.state.value is InstructionsPadState.Working)
+
+        controller.destroy()
+    }
+
+    @Test
+    fun wakePingAuthErrorOffersOpenDriveSetupWhileUploadStillCounts() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val wakePingSender = object : EmailWakePingSender {
+            override suspend fun sendWakePing(payload: EmailWakePingPayload): WakePingOutcome =
+                WakePingOutcome.Failed("Gmail send scope missing", isAuthError = true, attempts = 1)
+        }
+
+        val controller = createController(
+            dispatcher = dispatcher,
+            recorder = FakePadRecorder(),
+            uploader = FakePadUploader(),
+            wakePingSender = wakePingSender
+        )
+
+        controller.onPadTapped()
+        runCurrent()
+        controller.onPadTapped()
+        runCurrent()
+
+        val err = controller.state.value as InstructionsPadState.Error
+        assertEquals(PadErrorKind.WAKE_PING_FAILED, err.kind)
+        assertEquals(PadRetryAction.OPEN_DRIVE_SETUP, err.retryAction)
+        assertTrue(err.uploadStillCounts)
+
+        controller.destroy()
+    }
+
+    @Test
     fun normalizeAmplitudeIsMonotonicAndClamped() {
         assertEquals(0f, InstructionsPadController.normalizeAmplitude(0), 0.0001f)
         assertEquals(0f, InstructionsPadController.normalizeAmplitude(-50), 0.0001f)
@@ -469,6 +623,8 @@ class InstructionsPadControllerTest {
         onOpenDriveSetup: () -> Unit = {},
         onOpenSyncSetup: () -> Unit = {},
         onStillWorkingFeedback: () -> Unit = {},
+        wakePingSender: EmailWakePingSender? = null,
+        getActiveSongName: () -> String? = { null },
         pollIntervalMs: Long = 30_000L,
         foregroundCheckMinIntervalMs: Long = 5_000L,
         maxRecordingDurationMs: Long = 120_000L,
@@ -494,6 +650,8 @@ class InstructionsPadControllerTest {
         onOpenDriveSetup = onOpenDriveSetup,
         onOpenSyncSetup = onOpenSyncSetup,
         onStillWorkingFeedback = onStillWorkingFeedback,
+        wakePingSender = wakePingSender,
+        getActiveSongName = getActiveSongName,
         ioDispatcher = dispatcher,
         nowMs = { testScheduler.currentTime },
         nowIso = { "2026-12-23T02:00:00Z" },
@@ -590,9 +748,12 @@ class InstructionsPadControllerTest {
                             sessionFolder = DriveFolder("sess_default", "2026-12-23-0200"),
                             screenshotUploaded = true,
                             screenWidth = 1080,
-                            screenHeight = 2340
+                            screenHeight = 2340,
+                            audioFileId = "voice_audio_default"
                         ),
-                        inboxAudioFileName = "instructions-pad-20261223-020000.m4a"
+                        inboxAudioFileName = "instructions-pad-20261223-020000.m4a",
+                        inboxAudioFileId = "inbox_audio_default",
+                        uploadedAtIso = "2026-12-23T02:00:00Z"
                     )
                 )
             }

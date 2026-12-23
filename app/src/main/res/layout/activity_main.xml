@@ -705,6 +705,119 @@
                 android:textColor="#CBD5E1"
                 android:textSize="11.5sp" />
 
+            <!-- Explore Banner Suppression Override for INSTRUCTIONS Pad -->
+            <CheckBox
+                android:id="@+id/cbShowExploreBannerForPad"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:checked="false"
+                android:text="@string/explore_show_banner_for_pad_checkbox"
+                android:textColor="#CBD5E1"
+                android:textSize="11.5sp" />
+
+            <!-- Gmail Wake Ping Subsection -->
+            <CheckBox
+                android:id="@+id/cbEmailWakePingEnabled"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:checked="true"
+                android:text="@string/wake_ping_enabled_checkbox"
+                android:textColor="#CBD5E1"
+                android:textSize="11.5sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Gmail Send Permission (gmail.send)"
+                        android:textColor="#F1F5F9"
+                        android:textSize="12.5sp" />
+
+                    <TextView
+                        android:id="@+id/tvGmailAuthStatus"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Checking..."
+                        android:textColor="#94A3B8"
+                        android:textSize="11.5sp" />
+                </LinearLayout>
+
+                <androidx.appcompat.widget.AppCompatButton
+                    android:id="@+id/btnAuthorizeGmail"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:background="@drawable/bg_tool_btn"
+                    android:minHeight="0dp"
+                    android:paddingHorizontal="10dp"
+                    android:text="@string/btn_authorize_gmail"
+                    android:textAllCaps="false"
+                    android:textColor="#38BDF8"
+                    android:textSize="11.5sp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Mark's Muse Mail Address (Wake Ping Recipient)"
+                    android:textColor="#F1F5F9"
+                    android:textSize="12.5sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <EditText
+                        android:id="@+id/etWakePingEmail"
+                        android:layout_width="0dp"
+                        android:layout_height="38dp"
+                        android:layout_marginEnd="6dp"
+                        android:layout_weight="1"
+                        android:background="#020617"
+                        android:hint="@string/wake_ping_recipient_hint"
+                        android:inputType="textEmailAddress"
+                        android:paddingHorizontal="10dp"
+                        android:singleLine="true"
+                        android:textColor="#F8FAFC"
+                        android:textColorHint="#64748B"
+                        android:textSize="12.5sp" />
+
+                    <androidx.appcompat.widget.AppCompatButton
+                        android:id="@+id/btnSaveWakePingEmail"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:background="@drawable/bg_tool_btn"
+                        android:minHeight="0dp"
+                        android:paddingHorizontal="12dp"
+                        android:text="@string/btn_save_wake_ping_email"
+                        android:textAllCaps="false"
+                        android:textColor="#E2E8F0"
+                        android:textSize="12sp" />
+                </LinearLayout>
+            </LinearLayout>
+
             <!-- Agent Bridge Folder Row -->
             <LinearLayout
                 android:layout_width="match_parent"
@@ -777,6 +890,15 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
+                android:textColor="#94A3B8"
+                android:textSize="11.5sp"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/tvWakePingStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
                 android:textColor="#94A3B8"
                 android:textSize="11.5sp"
                 android:visibility="gone" />

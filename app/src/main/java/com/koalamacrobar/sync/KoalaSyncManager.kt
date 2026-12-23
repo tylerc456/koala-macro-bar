@@ -9,14 +9,18 @@ import com.koalamacrobar.BuildConfig
 import com.koalamacrobar.explore.DriveAuthException
 import com.koalamacrobar.explore.DriveAuthManager
 import com.koalamacrobar.explore.DriveRetryPolicy
+import com.koalamacrobar.explore.EmailWakePingPayload
 import com.koalamacrobar.explore.ExplorePreferences
 import com.koalamacrobar.explore.GoogleDriveBridgeClient
+import com.koalamacrobar.explore.GoogleGmailWakePingClient
+import com.koalamacrobar.explore.WakePingOutcome
 import com.koalamacrobar.update.UpdateReleaseParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -98,6 +102,40 @@ object KoalaSyncManager {
             onSuccess = { report, formattedSummary ->
                 syncPrefs.lastSyncAtMs = report.finishedAtMs
                 syncPrefs.lastSyncSummary = formattedSummary
+                val uploadedItems = report.uploadNamed(InstructionUploadOutcome.UPLOADED)
+                if (uploadedItems.isNotEmpty() && explorePrefs.emailWakePingEnabled) {
+                    val wakePingClient = GoogleGmailWakePingClient(
+                        tokenProvider = driveAuthManager,
+                        isEnabled = { explorePrefs.emailWakePingEnabled },
+                        getRecipientEmail = { explorePrefs.wakePingRecipientEmail }
+                    )
+                    managerScope.launch(Dispatchers.IO) {
+                        for (item in uploadedItems) {
+                            val fileId = item.uploadedFileId ?: continue
+                            val fileName = item.uploadedFileName ?: item.songName
+                            val timestamp = item.uploadedAtIso
+                                ?: KoalaInstructionsUploader.formatIsoUtc(report.finishedAtMs)
+                            val outcome = wakePingClient.sendWakePing(
+                                EmailWakePingPayload(
+                                    driveFileId = fileId,
+                                    driveFileName = fileName,
+                                    timestampIso = timestamp,
+                                    songName = item.songName
+                                )
+                            )
+                            val logLine = when (outcome) {
+                                is WakePingOutcome.Sent ->
+                                    "Email wake ping sent to ${outcome.recipient} for ${item.songName}"
+                                is WakePingOutcome.Skipped ->
+                                    "Email wake ping skipped: ${outcome.reason}"
+                                is WakePingOutcome.Failed ->
+                                    "Email wake ping failed for ${item.songName} (upload still counts): ${outcome.message}"
+                            }
+                            explorePrefs.lastWakePingSummary = logLine
+                            appendLog(appContext, logLine)
+                        }
+                    }
+                }
             },
             onFailure = { errorMessage ->
                 recordSyncFailure(syncPrefs, errorMessage)

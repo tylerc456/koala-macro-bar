@@ -324,10 +324,11 @@ class KoalaInstructionsUploader(
             val audioFileId = runTimed(uploadTimeoutMs, "Upload $audioFileName") {
                 target.uploadFile(inboxFolderId, audioFileName, extracted.mimeType, extracted.audioFile)
             }
+            val uploadedAtIso = formatIsoUtc(nowMs)
             val metadata = KoalaInstructionsMetadata(
                 songName = entry.name,
                 modifiedTime = entry.lastModified?.let { formatIsoUtc(it) },
-                uploadedAt = formatIsoUtc(nowMs),
+                uploadedAt = uploadedAtIso,
                 device = deviceName,
                 uploadKind = extracted.extension,
                 audioFile = audioFileName,
@@ -367,7 +368,9 @@ class KoalaInstructionsUploader(
                     songName = entry.name,
                     outcome = InstructionUploadOutcome.UPLOADED,
                     detail = detail,
-                    uploadedFileName = audioFileName
+                    uploadedFileName = audioFileName,
+                    uploadedFileId = audioFileId,
+                    uploadedAtIso = uploadedAtIso
                 )
             )
         } catch (e: CancellationException) {
@@ -409,10 +412,11 @@ class KoalaInstructionsUploader(
             val songFileId = runTimed(uploadTimeoutMs, "Upload $koalaFileName") {
                 target.uploadFile(inboxFolderId, koalaFileName, KoalaSyncConstants.WRITE_MIME_TYPE, tempSongFile)
             }
+            val uploadedAtIso = formatIsoUtc(nowMs)
             val metadata = KoalaInstructionsMetadata(
                 songName = entry.name,
                 modifiedTime = entry.lastModified?.let { formatIsoUtc(it) },
-                uploadedAt = formatIsoUtc(nowMs),
+                uploadedAt = uploadedAtIso,
                 device = deviceName,
                 uploadKind = "koala",
                 audioFile = koalaFileName,
@@ -453,7 +457,9 @@ class KoalaInstructionsUploader(
                     songName = entry.name,
                     outcome = InstructionUploadOutcome.UPLOADED,
                     detail = detail,
-                    uploadedFileName = koalaFileName
+                    uploadedFileName = koalaFileName,
+                    uploadedFileId = songFileId,
+                    uploadedAtIso = uploadedAtIso
                 )
             )
         } catch (e: CancellationException) {

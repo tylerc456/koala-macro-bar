@@ -47,6 +47,8 @@ class ExploreForegroundService : Service() {
     private var bannerController: ExploreBannerController? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var sessionJob: Job? = null
+    private var activeSessionOrigin: ExploreSessionOrigin = ExploreSessionOrigin.EXPLICIT_EXPLORE
+    private var activeSessionShowBanner: Boolean = true
 
     override fun onCreate() {
         super.onCreate()
@@ -60,14 +62,22 @@ class ExploreForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action ?: ACTION_START_EXPLORE) {
             ACTION_STOP_EXPLORE -> {
-                stopExploreSession(userRequested = true)
+                val silent = intent?.getBooleanExtra(EXTRA_SILENT_STOP, false) ?: false
+                stopExploreSession(userRequested = !silent)
                 return START_NOT_STICKY
             }
             ACTION_START_ASK_EXPLORE -> {
-                startExploreSession(openMuseOnStart = true, preparedSession = null)
+                startExploreSession(
+                    openMuseOnStart = true,
+                    preparedSession = null,
+                    origin = ExploreSessionOrigin.LEGACY_ASK
+                )
                 return START_NOT_STICKY
             }
             ACTION_START_PREPARED_EXPLORE -> {
+                val origin = ExploreSessionOrigin.fromWireValue(
+                    intent?.getStringExtra(EXTRA_SESSION_ORIGIN)
+                )
                 val folderId = intent?.getStringExtra(EXTRA_SESSION_FOLDER_ID)?.takeIf { it.isNotBlank() }
                 val folderName = intent?.getStringExtra(EXTRA_SESSION_FOLDER_NAME)?.takeIf { it.isNotBlank() }
                 if (folderId != null && folderName != null) {
@@ -81,14 +91,26 @@ class ExploreForegroundService : Service() {
                         initialScreenHeight = screenH,
                         initialLastAction = VoiceAskConstants.ASK_TYPE_VOICE
                     )
-                    startExploreSession(openMuseOnStart = false, preparedSession = prepared)
+                    startExploreSession(
+                        openMuseOnStart = false,
+                        preparedSession = prepared,
+                        origin = origin
+                    )
                 } else {
-                    startExploreSession(openMuseOnStart = false, preparedSession = null)
+                    startExploreSession(
+                        openMuseOnStart = false,
+                        preparedSession = null,
+                        origin = origin
+                    )
                 }
                 return START_NOT_STICKY
             }
             ACTION_START_EXPLORE -> {
-                startExploreSession(openMuseOnStart = false, preparedSession = null)
+                startExploreSession(
+                    openMuseOnStart = false,
+                    preparedSession = null,
+                    origin = ExploreSessionOrigin.EXPLICIT_EXPLORE
+                )
                 return START_NOT_STICKY
             }
             else -> return START_NOT_STICKY
@@ -103,6 +125,8 @@ class ExploreForegroundService : Service() {
         sessionJob = null
         bannerController?.dismiss()
         bannerController = null
+        ExploreSessionManager.setBannerVisible(false)
+        ExploreSessionManager.setSessionOrigin(null)
         releaseWakeLock()
         if (ExploreSessionManager.isRunning.value) {
             ExploreSessionManager.updateState(
@@ -120,9 +144,11 @@ class ExploreForegroundService : Service() {
 
     private fun startExploreSession(
         openMuseOnStart: Boolean,
-        preparedSession: PreparedExploreSession? = null
+        preparedSession: PreparedExploreSession? = null,
+        origin: ExploreSessionOrigin = ExploreSessionOrigin.EXPLICIT_EXPLORE
     ) {
         val initialDetail = when {
+            origin == ExploreSessionOrigin.INSTRUCTIONS_PAD -> "Pad instructions sent — waiting for Mark..."
             preparedSession != null -> "Voice ASK sent — waiting for Mark..."
             openMuseOnStart -> "Starting Explore & opening Muse..."
             else -> "Starting Explore session..."
@@ -139,7 +165,7 @@ class ExploreForegroundService : Service() {
                 ).show()
                 return
             }
-            // Voice ASK created a fresh session folder; replace the existing polling session cleanly.
+            // Voice ASK / pad created a fresh session folder; replace the existing polling session cleanly.
             sessionJob = null
             previousJob.cancel()
         }
@@ -167,19 +193,36 @@ class ExploreForegroundService : Service() {
 
         acquireWakeLock()
 
-        val banner = bannerController ?: ExploreBannerController(
-            context = this,
-            windowManager = windowManager,
-            onStopRequested = { stopExploreSession(userRequested = true) }
-        ).also { bannerController = it }
-        banner.show(
-            step = if (preparedSession?.initialStepAlreadyUploaded == true) 1 else 0,
-            subtitle = when {
-                preparedSession != null -> "Voice ASK sent — waiting for Mark..."
-                openMuseOnStart -> "Opening Muse..."
-                else -> "Preparing Drive folders..."
-            }
+        val showBanner = ExploreBannerPolicy.shouldShowBanner(
+            origin = origin,
+            showBannerForPadSessions = prefs.showExploreBannerForPadSessions
         )
+        activeSessionOrigin = origin
+        activeSessionShowBanner = showBanner
+        ExploreSessionManager.setSessionOrigin(origin)
+
+        if (showBanner) {
+            val banner = bannerController ?: ExploreBannerController(
+                context = this,
+                windowManager = windowManager,
+                onStopRequested = { stopExploreSession(userRequested = true) }
+            ).also { bannerController = it }
+            banner.show(
+                step = if (preparedSession?.initialStepAlreadyUploaded == true) 1 else 0,
+                subtitle = when {
+                    origin == ExploreSessionOrigin.INSTRUCTIONS_PAD ->
+                        "Pad instructions sent — waiting for Mark..."
+                    preparedSession != null -> "Voice ASK sent — waiting for Mark..."
+                    openMuseOnStart -> "Opening Muse..."
+                    else -> "Preparing Drive folders..."
+                }
+            )
+            ExploreSessionManager.setBannerVisible(banner.isShowing)
+        } else {
+            bannerController?.dismiss()
+            bannerController = null
+            ExploreSessionManager.setBannerVisible(false)
+        }
 
         if (openMuseOnStart) {
             ExploreSessionManager.setAskLaunching(true)
@@ -288,11 +331,17 @@ class ExploreForegroundService : Service() {
                 }
                 prefs.lastSessionSummary = summary
 
-                Toast.makeText(
-                    this@ExploreForegroundService,
-                    "Explore ended: ${result.endReason}",
-                    Toast.LENGTH_LONG
-                ).show()
+                if (ExploreBannerPolicy.shouldShowLifecycleToasts(
+                        origin = activeSessionOrigin,
+                        showBannerForPadSessions = activeSessionShowBanner
+                    )
+                ) {
+                    Toast.makeText(
+                        this@ExploreForegroundService,
+                        "Explore ended: ${result.endReason}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
 
                 cleanupAndStopSelf()
             }
@@ -304,12 +353,18 @@ class ExploreForegroundService : Service() {
         // Hide the banner immediately so STOP gives instant tactile/visual feedback.
         bannerController?.dismiss()
         bannerController = null
+        ExploreSessionManager.setBannerVisible(false)
 
         ExploreSessionManager.setAskLaunching(false)
 
         val job = sessionJob
         if (job != null && job.isActive) {
-            if (userRequested) {
+            if (userRequested &&
+                ExploreBannerPolicy.shouldShowLifecycleToasts(
+                    origin = activeSessionOrigin,
+                    showBannerForPadSessions = activeSessionShowBanner
+                )
+            ) {
                 Toast.makeText(this, "Stopping Explore Mode...", Toast.LENGTH_SHORT).show()
             }
             job.cancel()
@@ -322,16 +377,20 @@ class ExploreForegroundService : Service() {
         when (state) {
             is ExploreState.Running -> {
                 val subtitle = state.detail ?: state.phase
-                bannerController?.update(step = state.step, subtitle = subtitle)
+                if (activeSessionShowBanner) {
+                    bannerController?.update(step = state.step, subtitle = subtitle)
+                }
                 updateNotification(step = state.step, detail = subtitle)
             }
             is ExploreState.Ended -> {
                 bannerController?.dismiss()
                 bannerController = null
+                ExploreSessionManager.setBannerVisible(false)
             }
             is ExploreState.Idle -> {
                 bannerController?.dismiss()
                 bannerController = null
+                ExploreSessionManager.setBannerVisible(false)
             }
         }
     }
@@ -434,6 +493,8 @@ class ExploreForegroundService : Service() {
         sessionJob = null
         bannerController?.dismiss()
         bannerController = null
+        ExploreSessionManager.setBannerVisible(false)
+        ExploreSessionManager.setSessionOrigin(null)
         releaseWakeLock()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -450,6 +511,8 @@ class ExploreForegroundService : Service() {
         private const val EXTRA_INITIAL_STEP_UPLOADED = "extra_initial_step_uploaded"
         private const val EXTRA_INITIAL_SCREEN_W = "extra_initial_screen_w"
         private const val EXTRA_INITIAL_SCREEN_H = "extra_initial_screen_h"
+        private const val EXTRA_SESSION_ORIGIN = "extra_session_origin"
+        private const val EXTRA_SILENT_STOP = "extra_silent_stop"
 
         private const val CHANNEL_ID = "koala_macro_bar_explore"
         private const val NOTIFICATION_ID = 1043
@@ -472,13 +535,15 @@ class ExploreForegroundService : Service() {
             sessionFolder: DriveFolder,
             initialStepAlreadyUploaded: Boolean,
             screenWidth: Int?,
-            screenHeight: Int?
+            screenHeight: Int?,
+            origin: ExploreSessionOrigin = ExploreSessionOrigin.VOICE_ASK
         ) {
             val intent = Intent(context, ExploreForegroundService::class.java)
                 .setAction(ACTION_START_PREPARED_EXPLORE)
                 .putExtra(EXTRA_SESSION_FOLDER_ID, sessionFolder.id)
                 .putExtra(EXTRA_SESSION_FOLDER_NAME, sessionFolder.name)
                 .putExtra(EXTRA_INITIAL_STEP_UPLOADED, initialStepAlreadyUploaded)
+                .putExtra(EXTRA_SESSION_ORIGIN, origin.wireValue)
             if (screenWidth != null && screenHeight != null) {
                 intent.putExtra(EXTRA_INITIAL_SCREEN_W, screenWidth)
                 intent.putExtra(EXTRA_INITIAL_SCREEN_H, screenHeight)
@@ -486,10 +551,11 @@ class ExploreForegroundService : Service() {
             context.startForegroundService(intent)
         }
 
-        fun stop(context: Context) {
+        fun stop(context: Context, silent: Boolean = false) {
             if (ExploreSessionManager.isRunning.value) {
                 val intent = Intent(context, ExploreForegroundService::class.java)
                     .setAction(ACTION_STOP_EXPLORE)
+                    .putExtra(EXTRA_SILENT_STOP, silent)
                 context.startService(intent)
             }
         }

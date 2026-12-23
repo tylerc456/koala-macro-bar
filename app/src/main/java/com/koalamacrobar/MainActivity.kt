@@ -33,6 +33,8 @@ import com.koalamacrobar.explore.ExploreLogStore
 import com.koalamacrobar.explore.ExplorePreferences
 import com.koalamacrobar.explore.ExploreSessionManager
 import com.koalamacrobar.explore.ExploreState
+import com.koalamacrobar.explore.GmailWakePingConstants
+import com.koalamacrobar.explore.GmailWakePingFormatter
 import com.koalamacrobar.explore.GoogleDriveBridgeClient
 import com.koalamacrobar.overlay.FloatingOverlayService
 import com.koalamacrobar.service.MacroAccessibilityService
@@ -103,9 +105,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var driveSignInOutButton: Button
     private lateinit var driveReadOnlyCheckBox: CheckBox
     private lateinit var legacyAskCheckBox: CheckBox
+    private lateinit var showExploreBannerForPadCheckBox: CheckBox
+    private lateinit var emailWakePingEnabledCheckBox: CheckBox
+    private lateinit var gmailAuthStatusText: TextView
+    private lateinit var authorizeGmailButton: Button
+    private lateinit var wakePingEmailEditText: EditText
+    private lateinit var saveWakePingEmailButton: Button
     private lateinit var driveFolderStatusText: TextView
     private lateinit var exploreStatusText: TextView
     private lateinit var voiceAskStatusText: TextView
+    private lateinit var wakePingStatusText: TextView
     private lateinit var exploreLogPathText: TextView
     private lateinit var jsonPathText: TextView
     private lateinit var jsonEditor: EditText
@@ -118,6 +127,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingReturnToOverlayAfterMic: Boolean = false
     private var pendingMicPermissionForPad: Boolean = false
     private var suppressAutoReloadToast: Boolean = false
+    private var suppressExploreCheckboxToasts: Boolean = false
 
     private val requestNotificationPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -214,6 +224,32 @@ class MainActivity : AppCompatActivity() {
         refreshExploreSetupUi()
     }
 
+    private val gmailConsentRecoveryLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            uiScope.launch {
+                val tokenResult = runCatching { driveAuthManager.getGmailSendAccessToken() }
+                tokenResult.onSuccess {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Gmail send scope authorized for email wake pings.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }.onFailure { err ->
+                    Toast.makeText(
+                        this@MainActivity,
+                        err.message ?: "Gmail send authorization incomplete.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                refreshExploreSetupUi()
+            }
+        } else {
+            refreshExploreSetupUi()
+        }
+    }
+
     private val koalaFolderPickerLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -290,9 +326,16 @@ class MainActivity : AppCompatActivity() {
         driveSignInOutButton = findViewById(R.id.btnDriveSignInOut)
         driveReadOnlyCheckBox = findViewById(R.id.cbDriveReadOnlyScope)
         legacyAskCheckBox = findViewById(R.id.cbLegacyAskMuse)
+        showExploreBannerForPadCheckBox = findViewById(R.id.cbShowExploreBannerForPad)
+        emailWakePingEnabledCheckBox = findViewById(R.id.cbEmailWakePingEnabled)
+        gmailAuthStatusText = findViewById(R.id.tvGmailAuthStatus)
+        authorizeGmailButton = findViewById(R.id.btnAuthorizeGmail)
+        wakePingEmailEditText = findViewById(R.id.etWakePingEmail)
+        saveWakePingEmailButton = findViewById(R.id.btnSaveWakePingEmail)
         driveFolderStatusText = findViewById(R.id.tvDriveFolderStatus)
         exploreStatusText = findViewById(R.id.tvExploreStatus)
         voiceAskStatusText = findViewById(R.id.tvVoiceAskStatus)
+        wakePingStatusText = findViewById(R.id.tvWakePingStatus)
         exploreLogPathText = findViewById(R.id.tvExploreLogPath)
         jsonPathText = findViewById(R.id.tvJsonPath)
         jsonEditor = findViewById(R.id.etMacrosJson)
@@ -308,6 +351,9 @@ class MainActivity : AppCompatActivity() {
         exploreLogPathText.text = "Local log: ${ExploreLogStore(filesDir).logFile.absolutePath}"
         driveReadOnlyCheckBox.isChecked = explorePrefs.includeReadOnlyScope
         legacyAskCheckBox.isChecked = explorePrefs.legacyAskOpensMuse
+        showExploreBannerForPadCheckBox.isChecked = explorePrefs.showExploreBannerForPadSessions
+        emailWakePingEnabledCheckBox.isChecked = explorePrefs.emailWakePingEnabled
+        wakePingEmailEditText.setText(explorePrefs.wakePingRecipientEmail)
         koalaAutoReloadCheckBox.isChecked = koalaSyncPrefs.autoReloadAfterSync
 
         findViewById<Button>(R.id.btnGrantOverlay).setOnClickListener {
@@ -414,15 +460,56 @@ class MainActivity : AppCompatActivity() {
 
         legacyAskCheckBox.setOnCheckedChangeListener { _, isChecked ->
             explorePrefs.legacyAskOpensMuse = isChecked
-            Toast.makeText(
-                this,
-                if (isChecked) {
-                    "ASK set to legacy mode (switches to Muse)."
-                } else {
-                    "ASK set to overlay voice recording (never leaves Koala)."
-                },
-                Toast.LENGTH_SHORT
-            ).show()
+            if (!suppressExploreCheckboxToasts) {
+                Toast.makeText(
+                    this,
+                    if (isChecked) {
+                        "ASK set to legacy mode (switches to Muse)."
+                    } else {
+                        "ASK set to overlay voice recording (never leaves Koala)."
+                    },
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        showExploreBannerForPadCheckBox.setOnCheckedChangeListener { _, isChecked ->
+            explorePrefs.showExploreBannerForPadSessions = isChecked
+            if (!suppressExploreCheckboxToasts) {
+                Toast.makeText(
+                    this,
+                    if (isChecked) {
+                        "Explore banner will show during INSTRUCTIONS pad sessions."
+                    } else {
+                        "Explore banner hidden during INSTRUCTIONS pad loop (STOP stays in pad menu)."
+                    },
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        emailWakePingEnabledCheckBox.setOnCheckedChangeListener { _, isChecked ->
+            explorePrefs.emailWakePingEnabled = isChecked
+            refreshExploreSetupUi()
+            if (!suppressExploreCheckboxToasts) {
+                Toast.makeText(
+                    this,
+                    if (isChecked) {
+                        "Email wake ping enabled (${explorePrefs.wakePingRecipientEmail})."
+                    } else {
+                        "Email wake ping disabled."
+                    },
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        authorizeGmailButton.setOnClickListener {
+            handleAuthorizeGmailSend()
+        }
+
+        saveWakePingEmailButton.setOnClickListener {
+            handleSaveWakePingEmail()
         }
 
         findViewById<Button>(R.id.btnPickOrCreateFolder).setOnClickListener {
@@ -486,8 +573,15 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         isResumedForAuthRecovery = true
         suppressAutoReloadToast = true
+        suppressExploreCheckboxToasts = true
         koalaAutoReloadCheckBox.isChecked = koalaSyncPrefs.autoReloadAfterSync
+        showExploreBannerForPadCheckBox.isChecked = explorePrefs.showExploreBannerForPadSessions
+        emailWakePingEnabledCheckBox.isChecked = explorePrefs.emailWakePingEnabled
+        if (!wakePingEmailEditText.hasFocus()) {
+            wakePingEmailEditText.setText(explorePrefs.wakePingRecipientEmail)
+        }
         suppressAutoReloadToast = false
+        suppressExploreCheckboxToasts = false
         refreshPermissionStatuses()
         refreshExploreSetupUi()
         jsonEditor.setText(repository.readRawJson())
@@ -678,6 +772,54 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun handleAuthorizeGmailSend() {
+        if (driveAuthManager.getLastSignedInAccount() == null) {
+            Toast.makeText(
+                this,
+                "Sign in to Google to authorize Drive + Gmail Send.",
+                Toast.LENGTH_SHORT
+            ).show()
+            googleSignInLauncher.launch(driveAuthManager.getGmailConsentSignInIntent())
+            return
+        }
+
+        uiScope.launch {
+            val result = runCatching { driveAuthManager.getGmailSendAccessToken() }
+            result.onSuccess {
+                Toast.makeText(
+                    this@MainActivity,
+                    "Gmail send scope authorized (${driveAuthManager.getSignedInEmail() ?: "signed in"}).",
+                    Toast.LENGTH_SHORT
+                ).show()
+                refreshExploreSetupUi()
+            }.onFailure { error ->
+                if (error is DriveAuthException && error.recoveryIntent != null) {
+                    gmailConsentRecoveryLauncher.launch(error.recoveryIntent)
+                } else {
+                    // Fallback to GoogleSignIn consent intent requesting gmail.send explicitly.
+                    googleSignInLauncher.launch(driveAuthManager.getGmailConsentSignInIntent())
+                }
+            }
+        }
+    }
+
+    private fun handleSaveWakePingEmail() {
+        val raw = wakePingEmailEditText.text.toString().trim()
+        val candidate = raw.ifBlank { GmailWakePingConstants.DEFAULT_RECIPIENT_EMAIL }
+        if (!GmailWakePingFormatter.isValidEmail(candidate)) {
+            Toast.makeText(
+                this,
+                "Enter a valid email address (e.g. ${GmailWakePingConstants.DEFAULT_RECIPIENT_EMAIL}).",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        explorePrefs.wakePingRecipientEmail = candidate
+        wakePingEmailEditText.setText(candidate)
+        Toast.makeText(this, "Wake ping recipient saved: $candidate", Toast.LENGTH_SHORT).show()
+        refreshExploreSetupUi()
+    }
+
     private fun openDriveFolderPicker() {
         if (!driveAuthManager.isSignedInWithRequiredScopes()) {
             Toast.makeText(this, "Sign in to Google Drive first.", Toast.LENGTH_SHORT).show()
@@ -865,6 +1007,36 @@ class MainActivity : AppCompatActivity() {
             voiceAskStatusText.text = "Last Voice ASK: $voiceAskSummary"
         } else {
             voiceAskStatusText.visibility = View.GONE
+        }
+
+        val wakePingEnabled = explorePrefs.emailWakePingEnabled
+        val gmailGranted = driveAuthManager.hasGmailSendScope()
+        when {
+            !wakePingEnabled -> {
+                gmailAuthStatusText.text = "Disabled"
+                gmailAuthStatusText.setTextColor(0xFF94A3B8.toInt())
+                authorizeGmailButton.text = getString(R.string.btn_authorize_gmail)
+            }
+            email == null -> {
+                setStatusBadge(gmailAuthStatusText, false, "", "Sign in to Google first")
+                authorizeGmailButton.text = getString(R.string.btn_authorize_gmail)
+            }
+            gmailGranted -> {
+                setStatusBadge(gmailAuthStatusText, true, "Authorized ($email)", "")
+                authorizeGmailButton.text = "Verify Gmail"
+            }
+            else -> {
+                setStatusBadge(gmailAuthStatusText, false, "", "Consent needed (tap Authorize)")
+                authorizeGmailButton.text = getString(R.string.btn_authorize_gmail)
+            }
+        }
+
+        val wakePingSummary = explorePrefs.lastWakePingSummary
+        if (wakePingSummary != null) {
+            wakePingStatusText.visibility = View.VISIBLE
+            wakePingStatusText.text = "Last wake ping: $wakePingSummary"
+        } else {
+            wakePingStatusText.visibility = View.GONE
         }
         refreshKoalaSyncUi()
     }
