@@ -123,7 +123,8 @@ enum class SyncOutcome {
 data class SyncItemResult(
     val name: String,
     val outcome: SyncOutcome,
-    val detail: String
+    val detail: String,
+    val driveModifiedTime: String? = null
 )
 
 enum class InstructionUploadOutcome {

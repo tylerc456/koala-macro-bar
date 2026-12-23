@@ -264,6 +264,17 @@
                 android:textColor="#FBBF24"
                 android:textSize="11.5sp" />
 
+            <!-- Auto-reload setting -->
+            <CheckBox
+                android:id="@+id/cbKoalaAutoReload"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:checked="true"
+                android:text="@string/koala_auto_reload_checkbox"
+                android:textColor="#CBD5E1"
+                android:textSize="11.5sp" />
+
             <!-- Probe result -->
             <TextView
                 android:layout_width="wrap_content"

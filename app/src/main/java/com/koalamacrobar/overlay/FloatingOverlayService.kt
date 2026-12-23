@@ -45,10 +45,17 @@ import com.koalamacrobar.explore.GoogleDriveBridgeClient
 import com.koalamacrobar.explore.VoiceAskCoordinator
 import com.koalamacrobar.explore.VoiceAskPanelState
 import com.koalamacrobar.explore.VoiceAskUploader
+import com.koalamacrobar.service.AccessibilityKoalaUiDriver
 import com.koalamacrobar.service.MacroExecutionBridge
 import com.koalamacrobar.service.MacroRunState
+import com.koalamacrobar.sync.AutoReloadDecision
+import com.koalamacrobar.sync.AutoReloadPlan
+import com.koalamacrobar.sync.KoalaAutoReloadPlanner
+import com.koalamacrobar.sync.KoalaReloadResult
+import com.koalamacrobar.sync.KoalaSongReloadRunner
 import com.koalamacrobar.sync.KoalaSyncManager
 import com.koalamacrobar.sync.KoalaSyncOutcomeEvent
+import com.koalamacrobar.sync.KoalaSyncPreferences
 import com.koalamacrobar.sync.KoalaSyncStartResult
 import com.koalamacrobar.sync.KoalaSyncUiState
 import com.koalamacrobar.update.UpdateReleaseParser
@@ -79,6 +86,7 @@ class FloatingOverlayService : Service() {
     private lateinit var explorePrefs: ExplorePreferences
     private lateinit var driveAuthManager: DriveAuthManager
     private lateinit var pillPrefs: PillPreferences
+    private lateinit var koalaSyncPrefs: KoalaSyncPreferences
 
     private var rootView: View? = null
     private var pillContainer: View? = null
@@ -101,6 +109,9 @@ class FloatingOverlayService : Service() {
     private var calibrationController: CalibrationOverlayController? = null
     private var syncStatusController: SyncStatusOverlayController? = null
     private var trackingOverlaySync: Boolean = false
+    private var pendingForceReload: Boolean = false
+    private var autoReloadJob: Job? = null
+    private var isAutoReloading: Boolean = false
     private var voiceAskOverlayController: VoiceAskOverlayController? = null
     private var voiceAskCoordinator: VoiceAskCoordinator? = null
     private var voiceAskStateJob: Job? = null
@@ -112,6 +123,7 @@ class FloatingOverlayService : Service() {
         explorePrefs = ExplorePreferences(this)
         driveAuthManager = DriveAuthManager(this, explorePrefs)
         pillPrefs = PillPreferences(this)
+        koalaSyncPrefs = KoalaSyncPreferences(this)
         ensureNotificationChannel()
     }
 
@@ -164,6 +176,7 @@ class FloatingOverlayService : Service() {
 
     override fun onDestroy() {
         isDestroying = true
+        cancelAutoReload()
         teardownVoiceAsk()
         calibrationController?.dismiss()
         calibrationController = null
@@ -300,7 +313,12 @@ class FloatingOverlayService : Service() {
         }
 
         syncButton?.setOnClickListener {
-            handleSyncButtonClick()
+            handleSyncButtonClick(forceReload = false)
+        }
+
+        syncButton?.setOnLongClickListener {
+            handleSyncButtonClick(forceReload = true)
+            true
         }
 
         exploreButton?.setOnClickListener {
@@ -308,6 +326,7 @@ class FloatingOverlayService : Service() {
         }
 
         stopButton?.setOnClickListener {
+            cancelAutoReload()
             voiceAskCoordinator?.cancel()
             MacroExecutionBridge.stopMacro()
             ExploreForegroundService.stop(this)
@@ -387,21 +406,24 @@ class FloatingOverlayService : Service() {
 
         serviceScope.launch {
             KoalaSyncManager.outcomeEvents.collect { event ->
-                if (!trackingOverlaySync) return@collect
+                val wasOverlaySync = trackingOverlaySync
                 val canShowOverlay = calibrationController?.isShowing != true
                 when (event) {
                     is KoalaSyncOutcomeEvent.Completed -> {
                         trackingOverlaySync = false
-                        if (canShowOverlay) {
-                            syncStatusController?.showResult(
-                                summary = event.overlaySummary,
-                                hasItemFailures = event.hasItemFailures,
-                                onTapOpenLog = { openDashboard(MainActivity.SECTION_KOALA_SYNC) }
-                            )
-                        }
+                        val forceReload = if (wasOverlaySync) pendingForceReload else false
+                        pendingForceReload = false
+                        handleOverlaySyncCompleted(
+                            event = event,
+                            forceReload = forceReload,
+                            canShowOverlay = canShowOverlay,
+                            showSkipBanner = wasOverlaySync
+                        )
                     }
                     is KoalaSyncOutcomeEvent.Error -> {
+                        if (!wasOverlaySync) return@collect
                         trackingOverlaySync = false
+                        pendingForceReload = false
                         if (canShowOverlay) {
                             val focus = if (event.authRecoveryIntent != null) {
                                 MainActivity.SECTION_DRIVE_AUTH
@@ -661,25 +683,31 @@ class FloatingOverlayService : Service() {
         voiceAskOverlayController = null
     }
 
-    private fun handleSyncButtonClick() {
-        if (KoalaSyncManager.isBusy) return
+    private fun handleSyncButtonClick(forceReload: Boolean = false) {
+        if (KoalaSyncManager.isBusy || isAutoReloading) return
         trackingOverlaySync = true
+        pendingForceReload = forceReload
         when (val result = KoalaSyncManager.startSongSync(this)) {
             KoalaSyncStartResult.AlreadyRunning -> {
                 trackingOverlaySync = false
+                pendingForceReload = false
             }
             KoalaSyncStartResult.Started -> {
                 if (trackingOverlaySync &&
                     KoalaSyncManager.uiState.value.isSyncing &&
                     calibrationController?.isShowing != true
                 ) {
-                    syncStatusController?.showSyncing(
+                    val label = if (forceReload) {
+                        "Syncing + forcing Koala reload…"
+                    } else {
                         KoalaSyncManager.uiState.value.progressDetail ?: "Syncing songs from Drive…"
-                    )
+                    }
+                    syncStatusController?.showSyncing(label)
                 }
             }
             is KoalaSyncStartResult.Blocked -> {
                 trackingOverlaySync = false
+                pendingForceReload = false
                 val focus = if (result.blocked.reason.focusDriveAuth) {
                     MainActivity.SECTION_DRIVE_AUTH
                 } else {
@@ -692,6 +720,149 @@ class FloatingOverlayService : Service() {
                 )
             }
         }
+    }
+
+    private fun handleOverlaySyncCompleted(
+        event: KoalaSyncOutcomeEvent.Completed,
+        forceReload: Boolean,
+        canShowOverlay: Boolean,
+        showSkipBanner: Boolean
+    ) {
+        val folderKey = koalaSyncPrefs.loadGrant()?.folderKey
+        val trackedRecords = if (folderKey != null) koalaSyncPrefs.records(folderKey) else emptyList()
+        val conflictingAutomation = ExploreSessionManager.isRunning.value ||
+            voiceAskCoordinator?.isActive == true ||
+            MacroExecutionBridge.runState.value is MacroRunState.Running
+
+        val decision = KoalaAutoReloadPlanner.decide(
+            report = event.report,
+            autoReloadEnabled = koalaSyncPrefs.autoReloadAfterSync,
+            isKoalaForeground = MacroExecutionBridge.isKoalaForeground(),
+            isAccessibilityConnected = MacroExecutionBridge.isConnected(),
+            forceAttempt = forceReload,
+            isConflictingAutomationActive = conflictingAutomation,
+            syncedRecords = trackedRecords
+        )
+
+        when (decision) {
+            is AutoReloadDecision.Skip -> {
+                if (forceReload) {
+                    KoalaSyncManager.appendLog(this, "Auto-reload skipped (forced): ${decision.detail}")
+                }
+                if (showSkipBanner && canShowOverlay) {
+                    val summary = if (forceReload) {
+                        "${event.overlaySummary} • Reload skipped: ${decision.detail}"
+                    } else {
+                        event.overlaySummary
+                    }
+                    syncStatusController?.showResult(
+                        summary = summary,
+                        hasItemFailures = event.hasItemFailures,
+                        onTapOpenLog = { openDashboard(MainActivity.SECTION_KOALA_SYNC) }
+                    )
+                }
+            }
+            is AutoReloadDecision.Reload -> {
+                if (!canShowOverlay || isAutoReloading) return
+                startPostSyncAutoReload(
+                    event = event,
+                    plan = decision.plan
+                )
+            }
+        }
+    }
+
+    private fun startPostSyncAutoReload(
+        event: KoalaSyncOutcomeEvent.Completed,
+        plan: AutoReloadPlan
+    ) {
+        autoReloadJob?.cancel()
+        isAutoReloading = true
+        renderSyncControls(KoalaSyncManager.uiState.value)
+        renderStatusControls(
+            MacroExecutionBridge.runState.value,
+            ExploreSessionManager.state.value,
+            KoalaSyncManager.uiState.value
+        )
+        autoReloadJob = serviceScope.launch {
+            var terminalOverlayShown = false
+            try {
+                // Hide the top-center sync status banner during the brief accessibility tap sequence
+                // so it never intercepts Koala's top-right hamburger / LOAD / LOAD SONG touches.
+                syncStatusController?.setTemporarilyHidden(true)
+                delay(80L)
+
+                val runner = KoalaSongReloadRunner(
+                    driver = AccessibilityKoalaUiDriver(windowManager),
+                    log = { line -> KoalaSyncManager.appendLog(this@FloatingOverlayService, line) }
+                )
+                val reloadResult = runner.reload(plan = plan, report = event.report)
+
+                if (calibrationController?.isShowing == true || isDestroying) {
+                    return@launch
+                }
+
+                val formatted = KoalaAutoReloadPlanner.formatReloadOverlayMessage(
+                    syncOverlaySummary = event.overlaySummary,
+                    result = reloadResult
+                )
+                val openSyncLog = { openDashboard(MainActivity.SECTION_KOALA_SYNC) }
+
+                when (reloadResult) {
+                    is KoalaReloadResult.Succeeded -> {
+                        terminalOverlayShown = true
+                        syncStatusController?.showResult(
+                            summary = formatted,
+                            hasItemFailures = event.hasItemFailures,
+                            onTapOpenLog = openSyncLog
+                        )
+                    }
+                    is KoalaReloadResult.NeedsUserConfirmation -> {
+                        terminalOverlayShown = true
+                        syncStatusController?.showReloadConfirmation(
+                            message = formatted,
+                            onTapOpenLog = openSyncLog
+                        )
+                    }
+                    is KoalaReloadResult.Failed -> {
+                        terminalOverlayShown = true
+                        syncStatusController?.showReloadFailed(
+                            message = formatted,
+                            onTapOpenLog = openSyncLog
+                        )
+                    }
+                    is KoalaReloadResult.Cancelled -> {
+                        terminalOverlayShown = true
+                        syncStatusController?.showResult(
+                            summary = formatted,
+                            hasItemFailures = event.hasItemFailures,
+                            onTapOpenLog = openSyncLog
+                        )
+                    }
+                }
+            } finally {
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    if (!terminalOverlayShown) {
+                        syncStatusController?.dismiss()
+                    }
+                    isAutoReloading = false
+                    autoReloadJob = null
+                    renderSyncControls(KoalaSyncManager.uiState.value)
+                    renderStatusControls(
+                        MacroExecutionBridge.runState.value,
+                        ExploreSessionManager.state.value,
+                        KoalaSyncManager.uiState.value
+                    )
+                }
+            }
+        }
+    }
+
+    private fun cancelAutoReload() {
+        pendingForceReload = false
+        isAutoReloading = false
+        autoReloadJob?.cancel()
+        autoReloadJob = null
     }
 
     private fun handleExploreButtonClick() {
@@ -735,8 +906,15 @@ class FloatingOverlayService : Service() {
 
     private fun renderSyncControls(syncState: KoalaSyncUiState) {
         val sync = syncButton ?: return
+        val reloading = isAutoReloading
         when {
             syncState.isSyncing -> {
+                sync.text = getString(R.string.pill_btn_syncing)
+                sync.setBackgroundResource(R.drawable.bg_sync_btn_running)
+                sync.isEnabled = false
+                sync.alpha = 1.0f
+            }
+            reloading -> {
                 sync.text = getString(R.string.pill_btn_syncing)
                 sync.setBackgroundResource(R.drawable.bg_sync_btn_running)
                 sync.isEnabled = false
@@ -787,6 +965,15 @@ class FloatingOverlayService : Service() {
                 badge.text = "EXP ${runningExplore.step}"
                 badge.setTextColor(0xFF34D399.toInt())
             }
+            stop.setBackgroundResource(R.drawable.bg_stop_btn_active)
+            stop.alpha = 1.0f
+            return
+        }
+
+        if (isAutoReloading && macroState !is MacroRunState.Running) {
+            badge.visibility = View.VISIBLE
+            badge.text = "LOAD"
+            badge.setTextColor(0xFF38BDF8.toInt())
             stop.setBackgroundResource(R.drawable.bg_stop_btn_active)
             stop.alpha = 1.0f
             return
@@ -858,6 +1045,7 @@ class FloatingOverlayService : Service() {
 
     private fun openCalibrationMode() {
         if (calibrationController?.isShowing == true) return
+        cancelAutoReload()
         voiceAskCoordinator?.cancel()
         MacroExecutionBridge.stopMacro()
         ExploreForegroundService.stop(this)
@@ -939,6 +1127,7 @@ class FloatingOverlayService : Service() {
 
     private fun stopEverythingAndSelf() {
         isDestroying = true
+        cancelAutoReload()
         teardownVoiceAsk()
         MacroExecutionBridge.stopMacro()
         ExploreForegroundService.stop(this)

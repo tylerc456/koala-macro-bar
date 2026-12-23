@@ -92,6 +92,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var koalaTestWriteButton: Button
     private lateinit var koalaSyncNowButton: Button
     private lateinit var koalaSyncGateReasonText: TextView
+    private lateinit var koalaAutoReloadCheckBox: CheckBox
     private lateinit var koalaProbeResultText: TextView
     private lateinit var koalaSyncSummaryText: TextView
     private lateinit var koalaSyncLogText: TextView
@@ -263,6 +264,7 @@ class MainActivity : AppCompatActivity() {
         koalaTestWriteButton = findViewById(R.id.btnKoalaTestWrite)
         koalaSyncNowButton = findViewById(R.id.btnKoalaSyncNow)
         koalaSyncGateReasonText = findViewById(R.id.tvKoalaSyncGateReason)
+        koalaAutoReloadCheckBox = findViewById(R.id.cbKoalaAutoReload)
         koalaProbeResultText = findViewById(R.id.tvKoalaProbeResult)
         koalaSyncSummaryText = findViewById(R.id.tvKoalaSyncSummary)
         koalaSyncLogText = findViewById(R.id.tvKoalaSyncLog)
@@ -289,6 +291,7 @@ class MainActivity : AppCompatActivity() {
         exploreLogPathText.text = "Local log: ${ExploreLogStore(filesDir).logFile.absolutePath}"
         driveReadOnlyCheckBox.isChecked = explorePrefs.includeReadOnlyScope
         legacyAskCheckBox.isChecked = explorePrefs.legacyAskOpensMuse
+        koalaAutoReloadCheckBox.isChecked = koalaSyncPrefs.autoReloadAfterSync
 
         findViewById<Button>(R.id.btnGrantOverlay).setOnClickListener {
             openOverlaySettings()
@@ -353,6 +356,19 @@ class MainActivity : AppCompatActivity() {
         koalaClearLogButton.setOnClickListener {
             KoalaSyncManager.clearLog(this)
             refreshKoalaSyncUi()
+        }
+
+        koalaAutoReloadCheckBox.setOnCheckedChangeListener { _, isChecked ->
+            koalaSyncPrefs.autoReloadAfterSync = isChecked
+            Toast.makeText(
+                this,
+                if (isChecked) {
+                    "Auto-reload enabled (runs after sync when Koala is foreground)."
+                } else {
+                    "Auto-reload disabled (long-press pill SYNC to force)."
+                },
+                Toast.LENGTH_SHORT
+            ).show()
         }
 
         driveSignInOutButton.setOnClickListener {
