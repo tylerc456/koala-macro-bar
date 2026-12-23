@@ -75,6 +75,61 @@ class ExplorePreferences(context: Context) {
             prefs.edit().putString(KEY_LAST_APPROVAL_STATUS, value).apply()
         }
 
+    /**
+     * When false (default), hides the floating "Exploring - step N - tap STOP to end" banner
+     * during sessions originated from the floating INSTRUCTIONS pad (STOP remains in the pad
+     * long-press menu). Explicit Explore and ASK sessions always display the banner.
+     */
+    var showExploreBannerForPadSessions: Boolean
+        get() = prefs.getBoolean(
+            KEY_SHOW_EXPLORE_BANNER_FOR_PAD,
+            ExploreBannerPolicy.DEFAULT_SHOW_BANNER_FOR_PAD_SESSIONS
+        )
+        set(value) {
+            prefs.edit().putBoolean(KEY_SHOW_EXPLORE_BANNER_FOR_PAD, value).apply()
+        }
+
+    /**
+     * When true (default), sends a fire-and-forget Gmail wake ping to [wakePingRecipientEmail]
+     * after INSTRUCTIONS pad uploads succeed so Mark wakes immediately.
+     */
+    var emailWakePingEnabled: Boolean
+        get() = prefs.getBoolean(KEY_EMAIL_WAKE_PING_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_EMAIL_WAKE_PING_ENABLED, value).apply()
+        }
+
+    /** Mark's Muse Mail address to receive INSTRUCTIONS pad upload wake pings. */
+    var wakePingRecipientEmail: String
+        get() = prefs.getString(KEY_WAKE_PING_RECIPIENT_EMAIL, null)
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: GmailWakePingConstants.DEFAULT_RECIPIENT_EMAIL
+        set(value) {
+            val cleaned = value.trim().ifBlank { GmailWakePingConstants.DEFAULT_RECIPIENT_EMAIL }
+            prefs.edit().putString(KEY_WAKE_PING_RECIPIENT_EMAIL, cleaned).apply()
+        }
+
+    /**
+     * Email address for which a Gmail `gmail.send` OAuth token was successfully obtained
+     * (covers incremental consent completed via `UserRecoverableAuthException`).
+     */
+    var gmailConsentVerifiedEmail: String?
+        get() = prefs.getString(KEY_GMAIL_CONSENT_VERIFIED_EMAIL, null)?.takeIf { it.isNotBlank() }
+        set(value) {
+            if (value.isNullOrBlank()) {
+                prefs.edit().remove(KEY_GMAIL_CONSENT_VERIFIED_EMAIL).apply()
+            } else {
+                prefs.edit().putString(KEY_GMAIL_CONSENT_VERIFIED_EMAIL, value.trim()).apply()
+            }
+        }
+
+    var lastWakePingSummary: String?
+        get() = prefs.getString(KEY_LAST_WAKE_PING_SUMMARY, null)?.takeIf { it.isNotBlank() }
+        set(value) {
+            prefs.edit().putString(KEY_LAST_WAKE_PING_SUMMARY, value).apply()
+        }
+
     fun saveBridgeFolder(folder: DriveFolder) {
         prefs.edit()
             .putString(KEY_BRIDGE_FOLDER_ID, folder.id.trim())
@@ -100,5 +155,10 @@ class ExplorePreferences(context: Context) {
         private const val KEY_APPROVAL_POLLING_ENABLED = "approval_polling_enabled"
         private const val KEY_LAST_APPROVAL_NONCE = "last_approval_nonce"
         private const val KEY_LAST_APPROVAL_STATUS = "last_approval_status"
+        private const val KEY_SHOW_EXPLORE_BANNER_FOR_PAD = "show_explore_banner_for_pad"
+        private const val KEY_EMAIL_WAKE_PING_ENABLED = "email_wake_ping_enabled"
+        private const val KEY_WAKE_PING_RECIPIENT_EMAIL = "wake_ping_recipient_email"
+        private const val KEY_GMAIL_CONSENT_VERIFIED_EMAIL = "gmail_consent_verified_email"
+        private const val KEY_LAST_WAKE_PING_SUMMARY = "last_wake_ping_summary"
     }
 }

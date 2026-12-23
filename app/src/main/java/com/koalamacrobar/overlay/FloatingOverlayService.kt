@@ -45,8 +45,10 @@ import com.koalamacrobar.explore.ExploreConstants
 import com.koalamacrobar.explore.ExploreForegroundService
 import com.koalamacrobar.explore.ExplorePreferences
 import com.koalamacrobar.explore.ExploreSessionManager
+import com.koalamacrobar.explore.ExploreSessionOrigin
 import com.koalamacrobar.explore.ExploreState
 import com.koalamacrobar.explore.GoogleDriveBridgeClient
+import com.koalamacrobar.explore.GoogleGmailWakePingClient
 import com.koalamacrobar.explore.VoiceAskCoordinator
 import com.koalamacrobar.explore.VoiceAskJsonCodec
 import com.koalamacrobar.explore.VoiceAskUploader
@@ -404,6 +406,11 @@ class FloatingOverlayService : Service() {
             folderId = KoalaSyncConstants.AGENT_BRIDGE_FOLDER_ID,
             tokenProvider = driveAuthManager
         )
+        val wakePingClient = GoogleGmailWakePingClient(
+            tokenProvider = driveAuthManager,
+            isEnabled = { explorePrefs.emailWakePingEnabled },
+            getRecipientEmail = { explorePrefs.wakePingRecipientEmail }
+        )
 
         val controller = InstructionsPadController(
             scope = serviceScope,
@@ -453,13 +460,14 @@ class FloatingOverlayService : Service() {
                         sessionFolder = result.sessionFolder,
                         initialStepAlreadyUploaded = result.screenshotUploaded,
                         screenWidth = result.screenWidth,
-                        screenHeight = result.screenHeight
+                        screenHeight = result.screenHeight,
+                        origin = ExploreSessionOrigin.INSTRUCTIONS_PAD
                     )
                 }
             },
             onStopExplorePolling = {
                 if (ExploreSessionManager.isRunning.value) {
-                    ExploreForegroundService.stop(this)
+                    ExploreForegroundService.stop(this, silent = true)
                 }
             },
             onShowErrorDetail = { error ->
@@ -484,6 +492,11 @@ class FloatingOverlayService : Service() {
             onStatusLog = { summary ->
                 explorePrefs.lastVoiceAskSummary = summary
                 KoalaSyncManager.appendLog(this, summary)
+            },
+            wakePingSender = wakePingClient,
+            getActiveSongName = { resolveActiveKoalaSongName() },
+            onWakePingLog = { summary ->
+                explorePrefs.lastWakePingSummary = summary
             }
         )
         instructionsPadController = controller
@@ -506,7 +519,7 @@ class FloatingOverlayService : Service() {
             context = this,
             windowManager = windowManager,
             scope = serviceScope,
-            isExploreBannerShowing = { ExploreSessionManager.isRunning.value }
+            isExploreBannerShowing = { ExploreSessionManager.isBannerVisible.value }
         )
 
         padMenuController = InstructionsPadMenuController(
@@ -1028,7 +1041,8 @@ class FloatingOverlayService : Service() {
                     syncStatusController?.showResult(
                         summary = completedEvent.overlaySummary,
                         hasItemFailures = completedEvent.hasItemFailures,
-                        onTapOpenLog = openSyncLog
+                        onTapOpenLog = openSyncLog,
+                        brief = !completedEvent.hasItemFailures
                     )
                 }
                 PadReadySyncOutcome.Succeeded(completedEvent.overlaySummary)
@@ -1055,7 +1069,8 @@ class FloatingOverlayService : Service() {
                             syncStatusController?.showResult(
                                 summary = formatted,
                                 hasItemFailures = completedEvent.hasItemFailures,
-                                onTapOpenLog = openSyncLog
+                                onTapOpenLog = openSyncLog,
+                                brief = !completedEvent.hasItemFailures
                             )
                             PadReadySyncOutcome.Succeeded(formatted)
                         }
@@ -1076,7 +1091,8 @@ class FloatingOverlayService : Service() {
                             syncStatusController?.showResult(
                                 summary = formatted,
                                 hasItemFailures = completedEvent.hasItemFailures,
-                                onTapOpenLog = openSyncLog
+                                onTapOpenLog = openSyncLog,
+                                brief = !completedEvent.hasItemFailures
                             )
                             PadReadySyncOutcome.Succeeded(formatted)
                         }
@@ -1106,16 +1122,35 @@ class FloatingOverlayService : Service() {
         )
     }
 
-    private fun describePadStateForMenu(state: InstructionsPadState): String = when (state) {
-        is InstructionsPadState.Idle -> "State: INSTRUCTIONS (Idle)"
-        is InstructionsPadState.SyncingBeforeRecord -> "State: Syncing before recording…"
-        is InstructionsPadState.Recording ->
-            "State: Recording (${VoiceAskJsonCodec.formatDuration(state.elapsedMs)})"
-        is InstructionsPadState.Uploading -> "State: Uploading instructions…"
-        is InstructionsPadState.Working -> "State: Mark Working (polling Drive)"
-        is InstructionsPadState.Ready -> "State: Ready — tap pad to sync & reload"
-        is InstructionsPadState.SyncingAndReloading -> "State: Syncing & reloading Koala…"
-        is InstructionsPadState.Error -> "State: Error (tap pad for detail/retry)"
+    private fun describePadStateForMenu(state: InstructionsPadState): String {
+        val base = when (state) {
+            is InstructionsPadState.Idle -> "State: INSTRUCTIONS (Idle)"
+            is InstructionsPadState.SyncingBeforeRecord -> "State: Syncing before recording…"
+            is InstructionsPadState.Recording ->
+                "State: Recording (${VoiceAskJsonCodec.formatDuration(state.elapsedMs)})"
+            is InstructionsPadState.Uploading -> "State: Uploading instructions…"
+            is InstructionsPadState.Working -> "State: Mark Working (polling Drive)"
+            is InstructionsPadState.Ready -> "State: Ready — tap pad to sync & reload"
+            is InstructionsPadState.SyncingAndReloading -> "State: Syncing & reloading Koala…"
+            is InstructionsPadState.Error -> if (state.uploadStillCounts) {
+                "State: Wake ping failed (upload OK)"
+            } else {
+                "State: Error (tap pad for detail/retry)"
+            }
+        }
+        return if (ExploreSessionManager.isRunning.value) "$base • Explore active" else base
+    }
+
+    private fun resolveActiveKoalaSongName(): String? {
+        val folderKey = koalaSyncPrefs.loadGrant()?.folderKey ?: return null
+        val synced = koalaSyncPrefs.records(folderKey)
+        KoalaAutoReloadPlanner.selectTargetSong(
+            updatedItems = emptyList(),
+            fallbackSyncedRecords = synced
+        )?.first?.let { return it }
+        return koalaSyncPrefs.instructionRecords(folderKey)
+            .maxByOrNull { it.uploadedAtMs }
+            ?.songName
     }
 
     private fun handleExploreToggleFromMenu() {
@@ -1290,7 +1325,8 @@ class FloatingOverlayService : Service() {
                         sessionFolder = result.sessionFolder,
                         initialStepAlreadyUploaded = result.screenshotUploaded,
                         screenWidth = result.screenWidth,
-                        screenHeight = result.screenHeight
+                        screenHeight = result.screenHeight,
+                        origin = ExploreSessionOrigin.VOICE_ASK
                     )
                 }
             },

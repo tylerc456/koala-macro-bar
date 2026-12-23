@@ -108,13 +108,13 @@ class VoiceAskUploader(
             // 2. Upload prompt.m4a first so audio is always present before ask.json / step-001.json.
             if (!state.audioUploaded) {
                 onPhase("Uploading ${VoiceAskConstants.PROMPT_AUDIO_FILE_NAME}...")
-                drive.uploadFile(
+                val uploadedAudioId = drive.uploadFile(
                     parentId = sessionFolder.id,
                     fileName = VoiceAskConstants.PROMPT_AUDIO_FILE_NAME,
                     mimeType = VoiceAskConstants.PROMPT_AUDIO_MIME_TYPE,
                     file = recording.audioFile
                 )
-                state = state.copy(audioUploaded = true)
+                state = state.copy(audioUploaded = true, audioFileId = uploadedAudioId)
             }
 
             // 3. Upload ask.json metadata.
@@ -195,7 +195,8 @@ class VoiceAskUploader(
                         capturedScreen?.height
                     } else {
                         null
-                    }
+                    },
+                    audioFileId = state.audioFileId
                 )
             )
         } catch (e: CancellationException) {

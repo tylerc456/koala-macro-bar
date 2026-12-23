@@ -1,10 +1,13 @@
 package com.koalamacrobar.overlay
 
+import com.koalamacrobar.explore.EmailWakePingPayload
+import com.koalamacrobar.explore.EmailWakePingSender
 import com.koalamacrobar.explore.VoiceAskConstants
 import com.koalamacrobar.explore.VoiceAskJsonCodec
 import com.koalamacrobar.explore.VoiceAskRecording
 import com.koalamacrobar.explore.VoiceAskUploadResult
 import com.koalamacrobar.explore.VoiceRecorder
+import com.koalamacrobar.explore.WakePingOutcome
 import com.koalamacrobar.sync.DriveSongFile
 import com.koalamacrobar.sync.SyncedSongRecord
 import kotlinx.coroutines.CancellationException
@@ -67,6 +70,9 @@ class InstructionsPadController(
     private val onOpenSyncSetup: () -> Unit = {},
     private val onStillWorkingFeedback: () -> Unit = {},
     private val onStatusLog: (String) -> Unit = {},
+    private val wakePingSender: EmailWakePingSender? = null,
+    private val getActiveSongName: () -> String? = { null },
+    private val onWakePingLog: (String) -> Unit = {},
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val nowIso: () -> String = { Instant.ofEpochMilli(nowMs()).toString() },
@@ -84,6 +90,8 @@ class InstructionsPadController(
     private var recordingTimerJob: Job? = null
     private var workingPollJob: Job? = null
     private var onDemandCheckJob: Job? = null
+    private var wakePingJob: Job? = null
+    private var isCheckingReadyNow: Boolean = false
     private var recordingStartMs: Long = 0L
     private var lastReadyCheckMs: Long = 0L
     private var workingBaseline: Map<String, DriveSongFingerprint>? = null
@@ -112,7 +120,7 @@ class InstructionsPadController(
      * respecting [foregroundCheckMinIntervalMs] so rapid window events never burst Drive.
      */
     fun onKoalaForegrounded() {
-        if (_state.value !is InstructionsPadState.Working) return
+        if (!isWaitingForMark()) return
         val elapsed = nowMs() - lastReadyCheckMs
         if (lastReadyCheckMs > 0L && elapsed < foregroundCheckMinIntervalMs) return
         checkDriveReadyNow(fromUserTap = false)
@@ -133,6 +141,20 @@ class InstructionsPadController(
                 }
             }
             PadRetryAction.READY_SYNC -> startReadySyncAndReloadFlow()
+            PadRetryAction.RETRY_WAKE_PING -> {
+                val payload = current.savedWakePing
+                _state.value = InstructionsPadState.Working(
+                    sessionId = workingSessionId,
+                    checkingNow = isCheckingReadyNow,
+                    lastCheckAtMs = lastReadyCheckMs.takeIf { it > 0L }
+                )
+                if (workingPollJob?.isActive != true) {
+                    startWorkingPollLoop()
+                }
+                if (payload != null) {
+                    launchWakePingFireAndForget(payload)
+                }
+            }
             PadRetryAction.OPEN_MIC_PERMISSION -> {
                 resumeRecordingAfterMicPermission = true
                 onRequestMicPermission()
@@ -153,9 +175,25 @@ class InstructionsPadController(
         beginRecording()
     }
 
-    /** Dismisses an error and returns the pad to [InstructionsPadState.Idle]. */
+    /**
+     * Dismisses an error.
+     * For [PadErrorKind.WAKE_PING_FAILED] where [InstructionsPadState.Error.uploadStillCounts] is
+     * true, returns to [InstructionsPadState.Working] so Drive polling continues uninterrupted;
+     * for all other errors returns cleanly to [InstructionsPadState.Idle].
+     */
     fun dismissError() {
         val current = _state.value as? InstructionsPadState.Error ?: return
+        if (current.uploadStillCounts && current.kind == PadErrorKind.WAKE_PING_FAILED) {
+            _state.value = InstructionsPadState.Working(
+                sessionId = workingSessionId,
+                checkingNow = isCheckingReadyNow,
+                lastCheckAtMs = lastReadyCheckMs.takeIf { it > 0L }
+            )
+            if (workingPollJob?.isActive != true) {
+                startWorkingPollLoop()
+            }
+            return
+        }
         if (current.savedRecording != null) {
             runCatching { current.savedRecording.audioFile.delete() }
         }
@@ -453,6 +491,25 @@ class InstructionsPadController(
 
                         onStartExplorePolling(result.voiceAskResult)
                         enterWorkingState(sessionId)
+
+                        // Fire-and-forget email wake ping so Mark wakes immediately instead of
+                        // waiting for 1-minute Drive polling. Failure surfaces in pad error state
+                        // while the upload and Working polling still count.
+                        if (wakePingSender != null) {
+                            val pingPayload = EmailWakePingPayload(
+                                driveFileId = result.inboxAudioFileId
+                                    ?: result.voiceAskResult.audioFileId
+                                    ?: result.voiceAskResult.sessionFolder.id,
+                                driveFileName = result.inboxAudioFileName
+                                    ?: VoiceAskConstants.PROMPT_AUDIO_FILE_NAME,
+                                timestampIso = result.uploadedAtIso ?: recording.createdAtIso,
+                                songName = getActiveSongName()?.trim()?.takeIf { it.isNotEmpty() }
+                                    ?: "unknown",
+                                exploreSessionId = sessionId,
+                                durationMs = recording.durationMs
+                            )
+                            launchWakePingFireAndForget(pingPayload)
+                        }
                     }
                     is InstructionsPadUploadOutcome.Failure -> {
                         onStatusLog("Pad upload failed: ${outcome.message}")
@@ -484,48 +541,122 @@ class InstructionsPadController(
     private fun enterWorkingState(sessionId: String?) {
         workingPollJob?.cancel()
         onDemandCheckJob?.cancel()
+        isCheckingReadyNow = false
         _state.value = InstructionsPadState.Working(
             sessionId = sessionId,
             checkingNow = false,
             lastCheckAtMs = lastReadyCheckMs.takeIf { it > 0L }
         )
+        startWorkingPollLoop()
+    }
+
+    private fun startWorkingPollLoop() {
+        workingPollJob?.cancel()
         workingPollJob = scope.launch {
-            while (_state.value is InstructionsPadState.Working) {
+            while (isWaitingForMark()) {
                 sleepFn(pollIntervalMs)
-                if (_state.value !is InstructionsPadState.Working) break
+                if (!isWaitingForMark()) break
                 performReadyCheckOnce(fromUserTap = false)
             }
         }
     }
 
+    private fun isWaitingForMark(): Boolean {
+        val current = _state.value
+        return current is InstructionsPadState.Working ||
+            (current is InstructionsPadState.Error &&
+                current.kind == PadErrorKind.WAKE_PING_FAILED &&
+                current.uploadStillCounts)
+    }
+
+    private fun launchWakePingFireAndForget(payload: EmailWakePingPayload) {
+        val sender = wakePingSender ?: return
+        wakePingJob?.cancel()
+        wakePingJob = scope.launch {
+            val outcome = try {
+                withContext(ioDispatcher) { sender.sendWakePing(payload) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                WakePingOutcome.Failed(
+                    message = t.message ?: t.javaClass.simpleName,
+                    isAuthError = false
+                )
+            }
+
+            when (outcome) {
+                is WakePingOutcome.Sent -> {
+                    val msgIdNote = outcome.messageId?.let { " (msg $it)" }.orEmpty()
+                    val summary = "Email wake ping sent to ${outcome.recipient}$msgIdNote"
+                    onWakePingLog(summary)
+                    onStatusLog(summary)
+                }
+                is WakePingOutcome.Skipped -> {
+                    val summary = "Email wake ping skipped: ${outcome.reason}"
+                    onWakePingLog(summary)
+                }
+                is WakePingOutcome.Failed -> {
+                    val summary = "Email wake ping failed (upload still counts): ${outcome.message}"
+                    onWakePingLog(summary)
+                    onStatusLog(summary)
+                    // Surface wake-ping failure in pad error state without stopping Working
+                    // polling or cancelling the upload/Explore session.
+                    if (_state.value is InstructionsPadState.Working) {
+                        _state.value = InstructionsPadState.Error(
+                            message = "Upload succeeded (${payload.driveFileName}), but email wake ping failed: " +
+                                "${outcome.message}\n\nYour upload still counts — Mark will pick it up via Drive polling.",
+                            kind = PadErrorKind.WAKE_PING_FAILED,
+                            retryAction = if (outcome.isAuthError) {
+                                PadRetryAction.OPEN_DRIVE_SETUP
+                            } else {
+                                PadRetryAction.RETRY_WAKE_PING
+                            },
+                            savedWakePing = payload,
+                            uploadStillCounts = true
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     private fun checkDriveReadyNow(fromUserTap: Boolean) {
-        val current = _state.value as? InstructionsPadState.Working ?: return
-        if (current.checkingNow || onDemandCheckJob?.isActive == true) return
+        if (!isWaitingForMark()) return
+        if (isCheckingReadyNow || onDemandCheckJob?.isActive == true) return
         onDemandCheckJob = scope.launch {
             performReadyCheckOnce(fromUserTap = fromUserTap)
         }
     }
 
     private suspend fun performReadyCheckOnce(fromUserTap: Boolean) {
-        val current = _state.value as? InstructionsPadState.Working ?: return
-        if (current.checkingNow) return
+        if (!isWaitingForMark() || isCheckingReadyNow) return
 
-        _state.value = current.copy(checkingNow = true)
+        isCheckingReadyNow = true
+        val initialWorking = _state.value as? InstructionsPadState.Working
+        if (initialWorking != null) {
+            _state.value = initialWorking.copy(checkingNow = true)
+        }
+
         val result = try {
             withContext(ioDispatcher) { listDriveSongs() }
         } catch (e: CancellationException) {
+            isCheckingReadyNow = false
             throw e
         } catch (t: Throwable) {
             Result.failure(t)
         }
 
+        isCheckingReadyNow = false
         val now = nowMs()
         lastReadyCheckMs = now
 
-        val latest = _state.value as? InstructionsPadState.Working ?: return
+        if (!isWaitingForMark()) return
+        val latestWorking = _state.value as? InstructionsPadState.Working
         val driveFiles = result.getOrElse { err ->
             onStatusLog("Pad ready-poll skipped (${err.message ?: err.javaClass.simpleName})")
-            _state.value = latest.copy(checkingNow = false, lastCheckAtMs = now)
+            if (latestWorking != null) {
+                _state.value = latestWorking.copy(checkingNow = false, lastCheckAtMs = now)
+            }
             if (fromUserTap) onStillWorkingFeedback()
             return
         }
@@ -539,10 +670,14 @@ class InstructionsPadController(
         if (detection.isReady) {
             workingPollJob?.cancel()
             workingPollJob = null
+            wakePingJob?.cancel()
+            wakePingJob = null
             onStatusLog("Pad READY: detected updated Drive song(s): ${detection.changedSongs.joinToString()}")
             _state.value = InstructionsPadState.Ready(changedSongNames = detection.changedSongs)
         } else {
-            _state.value = latest.copy(checkingNow = false, lastCheckAtMs = now)
+            if (latestWorking != null) {
+                _state.value = latestWorking.copy(checkingNow = false, lastCheckAtMs = now)
+            }
             if (fromUserTap) {
                 onStillWorkingFeedback()
             }
@@ -622,6 +757,9 @@ class InstructionsPadController(
         workingPollJob = null
         onDemandCheckJob?.cancel()
         onDemandCheckJob = null
+        wakePingJob?.cancel()
+        wakePingJob = null
+        isCheckingReadyNow = false
     }
 
     companion object {
