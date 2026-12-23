@@ -1,0 +1,228 @@
+package com.koalamacrobar.overlay
+
+import com.koalamacrobar.explore.DriveAuthException
+import com.koalamacrobar.explore.DriveFileRef
+import com.koalamacrobar.explore.DriveFolder
+import com.koalamacrobar.explore.ExploreDriveGateway
+import com.koalamacrobar.explore.VoiceAskRecording
+import com.koalamacrobar.explore.VoiceAskUploader
+import com.koalamacrobar.service.CapturedScreenshot
+import com.koalamacrobar.sync.InstructionsUploadTarget
+import kotlinx.coroutines.test.runTest
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.io.IOException
+
+class InstructionsPadUploaderTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun uploadsToBothExploreSessionAndInstructionsInboxThenDeletesLocalAudio() = runTest {
+        val audioFile = File(tempFolder.newFolder("rec"), "prompt.m4a").apply {
+            writeBytes(byteArrayOf(10, 20, 30, 40, 50))
+        }
+        val drive = FakeExploreDrive()
+        val inbox = FakeInboxTarget()
+        val uploader = createUploader(drive, inbox)
+
+        val outcome = uploader.upload(
+            recording = VoiceAskRecording(
+                audioFile = audioFile,
+                durationMs = 6_250L,
+                createdAtIso = "2026-12-23T02:10:00Z"
+            ),
+            bridgeFolderId = "bridge_1"
+        )
+
+        assertTrue("Expected Success, got $outcome", outcome is InstructionsPadUploadOutcome.Success)
+        val result = (outcome as InstructionsPadUploadOutcome.Success).result
+        assertEquals("2026-12-23-0210", result.voiceAskResult.sessionFolder.name)
+        assertEquals("instructions-pad-20261223-021000.m4a", result.inboxAudioFileName)
+
+        // Explore session got prompt.m4a + ask.json + screenshot
+        assertEquals(
+            listOf("prompt.m4a", "ask.json", "step-001.jpg", "step-001.json"),
+            drive.uploadedNames
+        )
+        // instructions-inbox got audio copy + metadata JSON referencing the Explore session
+        assertEquals(listOf("instructions-pad-20261223-021000.m4a"), inbox.uploadedFiles)
+        assertEquals(listOf("instructions-pad-20261223-021000.json"), inbox.uploadedTexts.keys.toList())
+        val meta = JSONObject(inbox.uploadedTexts["instructions-pad-20261223-021000.json"]!!)
+        assertEquals("instructions_pad", meta.getString("source"))
+        assertEquals("m4a", meta.getString("upload_kind"))
+        assertEquals("2026-12-23-0210", meta.getString("explore_session"))
+        assertEquals(6_250L, meta.getLong("duration_ms"))
+        assertEquals(5L, meta.getLong("audio_size"))
+
+        // Local audio cleaned up only after both succeeded
+        assertFalse(audioFile.exists())
+    }
+
+    @Test
+    fun inboxFailurePreservesLocalAudioAndRetrySkipsExploreDuplicate() = runTest {
+        val audioFile = File(tempFolder.newFolder("rec_retry"), "prompt.m4a").apply {
+            writeBytes(byteArrayOf(1, 2, 3, 4, 5, 6, 7))
+        }
+        val drive = FakeExploreDrive()
+        val inbox = FakeInboxTarget(failFileUpload = true)
+        val uploader = createUploader(drive, inbox)
+        val recording = VoiceAskRecording(
+            audioFile = audioFile,
+            durationMs = 4_000L,
+            createdAtIso = "2026-12-23T02:10:00Z"
+        )
+
+        val first = uploader.upload(recording = recording, bridgeFolderId = "bridge_1")
+        assertTrue("Expected Failure on inbox error, got $first", first is InstructionsPadUploadOutcome.Failure)
+        val failure = first as InstructionsPadUploadOutcome.Failure
+        assertFalse(failure.isAuthError)
+        assertTrue("Original audio must remain intact on inbox failure", audioFile.exists())
+        assertEquals(1, drive.createdSessionCount)
+
+        // Retry with fixed inbox: Explore upload must NOT re-run
+        inbox.failFileUpload = false
+        val second = uploader.upload(
+            recording = recording,
+            bridgeFolderId = "bridge_1",
+            initialState = failure.retryState
+        )
+        assertTrue("Expected Success on retry, got $second", second is InstructionsPadUploadOutcome.Success)
+        assertEquals("Explore session must not be duplicated on retry", 1, drive.createdSessionCount)
+        assertEquals(1, inbox.uploadedFiles.size)
+        assertEquals(1, inbox.uploadedTexts.size)
+        assertFalse("Original audio deleted after retry succeeds", audioFile.exists())
+    }
+
+    @Test
+    fun inboxAuthExceptionSetsAuthErrorFlagAndKeepsAudio() = runTest {
+        val audioFile = File(tempFolder.newFolder("rec_auth"), "prompt.m4a").apply {
+            writeBytes(byteArrayOf(9, 8, 7))
+        }
+        val drive = FakeExploreDrive()
+        val inbox = FakeInboxTarget(throwAuthError = true)
+        val uploader = createUploader(drive, inbox)
+
+        val outcome = uploader.upload(
+            recording = VoiceAskRecording(
+                audioFile = audioFile,
+                durationMs = 2_000L,
+                createdAtIso = "2026-12-23T02:10:00Z"
+            ),
+            bridgeFolderId = "bridge_1"
+        )
+
+        assertTrue(outcome is InstructionsPadUploadOutcome.Failure)
+        assertTrue((outcome as InstructionsPadUploadOutcome.Failure).isAuthError)
+        assertTrue(audioFile.exists())
+    }
+
+    private fun createUploader(
+        drive: FakeExploreDrive,
+        inbox: FakeInboxTarget
+    ): InstructionsPadUploader {
+        // 2026-12-23T02:10:00Z in epoch ms
+        val fixedEpochMs = 1_798_013_400_000L - 6 * 3_600_000L
+        val voiceAskUploader = VoiceAskUploader(
+            drive = drive,
+            screenshotCapture = { outFile ->
+                outFile.parentFile?.mkdirs()
+                outFile.writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x01))
+                Result.success(CapturedScreenshot(outFile, 1080, 2340))
+            },
+            tempDir = tempFolder.newFolder("shots_${System.nanoTime()}"),
+            appVersion = "v1.0.0",
+            nowMs = { fixedEpochMs },
+            nowIso = { "2026-12-23T02:10:00Z" },
+            sessionFolderNameFormatter = { "2026-12-23-0210" }
+        )
+        return InstructionsPadUploader(
+            voiceAskUploader = voiceAskUploader,
+            inboxTarget = inbox,
+            tempDir = tempFolder.newFolder("pad_tmp_${System.nanoTime()}"),
+            deviceName = "Pixel Test",
+            appVersion = "v1.0.0",
+            nowMs = { 1_797_991_800_000L } // 2026-12-23T02:10:00Z
+        )
+    }
+
+    private class FakeExploreDrive : ExploreDriveGateway {
+        var createdSessionCount = 0
+        val uploadedNames = mutableListOf<String>()
+
+        override suspend fun listFolders(limit: Int): List<DriveFolder> = emptyList()
+        override suspend fun getFolder(folderId: String): DriveFolder = DriveFolder(folderId, "Agent Bridge")
+        override suspend fun findOrCreateFolder(name: String, parentId: String?): DriveFolder =
+            DriveFolder("folder_$name", name)
+
+        override suspend fun createUniqueSessionFolder(exploreFolderId: String, baseName: String): DriveFolder {
+            createdSessionCount++
+            return DriveFolder("sess_$createdSessionCount", baseName)
+        }
+
+        override suspend fun uploadFile(
+            parentId: String,
+            fileName: String,
+            mimeType: String,
+            file: File
+        ): String {
+            uploadedNames += fileName
+            return "file_${uploadedNames.size}"
+        }
+
+        override suspend fun uploadText(
+            parentId: String,
+            fileName: String,
+            mimeType: String,
+            content: String
+        ): String {
+            uploadedNames += fileName
+            return "text_${uploadedNames.size}"
+        }
+
+        override suspend fun findFileByName(parentId: String, fileName: String): DriveFileRef? = null
+        override suspend fun downloadText(fileId: String): String = ""
+    }
+
+    private class FakeInboxTarget(
+        var failFileUpload: Boolean = false,
+        var throwAuthError: Boolean = false
+    ) : InstructionsUploadTarget {
+        val uploadedFiles = mutableListOf<String>()
+        val uploadedTexts = linkedMapOf<String, String>()
+
+        override suspend fun resolveInboxFolderId(): String {
+            if (throwAuthError) throw DriveAuthException("Token expired")
+            return "inbox_folder_1"
+        }
+
+        override suspend fun uploadFile(
+            parentId: String,
+            fileName: String,
+            mimeType: String,
+            file: File
+        ): String {
+            if (throwAuthError) throw DriveAuthException("Token expired")
+            if (failFileUpload) throw IOException("Simulated inbox network error")
+            uploadedFiles += fileName
+            return "inbox_audio_${uploadedFiles.size}"
+        }
+
+        override suspend fun uploadText(
+            parentId: String,
+            fileName: String,
+            mimeType: String,
+            content: String
+        ): String {
+            uploadedTexts[fileName] = content
+            return "inbox_meta_${uploadedTexts.size}"
+        }
+    }
+}

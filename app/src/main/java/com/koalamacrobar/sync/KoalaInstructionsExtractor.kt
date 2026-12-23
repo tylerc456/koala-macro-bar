@@ -116,6 +116,21 @@ object KoalaInstructionsExtractor {
                     matchingPads += pad
                 }
             }
+            var usedPad0Fallback = false
+            if (matchingPads.isEmpty()) {
+                val recordedSampleIds = collectRecordedSampleIds(root)
+                for (i in 0 until pads.length()) {
+                    val pad = pads.optJSONObject(i) ?: continue
+                    val padIndex = optIntFlexible(pad, "pad")
+                    if (padIndex != KoalaSyncConstants.INSTRUCTIONS_FALLBACK_PAD_INDEX) continue
+                    val label = pad.optString("label", "").trim()
+                    val sampleId = optIntFlexible(pad, "sampleId")
+                    if (label.isEmpty() || (sampleId != null && sampleId in recordedSampleIds)) {
+                        matchingPads += pad
+                        usedPad0Fallback = true
+                    }
+                }
+            }
             if (matchingPads.isEmpty()) {
                 return InstructionExtractionResult.NoInstructionsPad
             }
@@ -125,7 +140,8 @@ object KoalaInstructionsExtractor {
             var emptyCandidate: InstructionExtractionResult.EmptyAudio? = null
 
             for (pad in matchingPads) {
-                val label = pad.optString("label", targetLabel).trim().ifEmpty { targetLabel }
+                val defaultLabel = if (usedPad0Fallback) KoalaSyncConstants.INSTRUCTIONS_PAD0_FALLBACK_LABEL else targetLabel
+                val label = pad.optString("label", "").trim().ifEmpty { defaultLabel }
                 val padIndex = optIntFlexible(pad, "pad")
                 val sampleId = optIntFlexible(pad, "sampleId")
                 val startFrame = optLongFlexible(pad, "start") ?: 0L
@@ -500,6 +516,20 @@ object KoalaInstructionsExtractor {
             is String -> raw.trim().toIntOrNull()
             else -> null
         }
+    }
+
+    private fun collectRecordedSampleIds(root: JSONObject): Set<Int> {
+        val samples = root.optJSONArray("samples") ?: return emptySet()
+        val ids = mutableSetOf<Int>()
+        for (i in 0 until samples.length()) {
+            val sample = samples.optJSONObject(i) ?: continue
+            val id = optIntFlexible(sample, "id") ?: continue
+            val source = sample.optJSONObject("metadata")?.optString("source", "")?.trim().orEmpty()
+            if (source.equals("Recorded", ignoreCase = true)) {
+                ids += id
+            }
+        }
+        return ids
     }
 
     private fun optLongFlexible(obj: JSONObject, key: String): Long? {

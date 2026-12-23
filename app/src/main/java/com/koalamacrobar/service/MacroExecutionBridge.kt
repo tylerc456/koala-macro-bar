@@ -6,8 +6,11 @@ import com.koalamacrobar.explore.ExploreConstants
 import com.koalamacrobar.explore.ExploreGlobalAction
 import com.koalamacrobar.sync.UiBounds
 import com.koalamacrobar.sync.UiTreeSnapshot
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 import java.lang.ref.WeakReference
@@ -39,6 +42,9 @@ object MacroExecutionBridge {
     private val _runState = MutableStateFlow<MacroRunState>(MacroRunState.Idle)
     val runState: StateFlow<MacroRunState> = _runState.asStateFlow()
 
+    private val _koalaForegroundEvents = MutableSharedFlow<Long>(extraBufferCapacity = 8)
+    val koalaForegroundEvents: SharedFlow<Long> = _koalaForegroundEvents.asSharedFlow()
+
     internal fun attach(service: MacroAccessibilityService) {
         serviceRef = WeakReference(service)
         _serviceConnected.value = true
@@ -54,6 +60,10 @@ object MacroExecutionBridge {
 
     internal fun updateState(state: MacroRunState) {
         _runState.value = state
+    }
+
+    internal fun notifyKoalaForegrounded(timestampMs: Long = System.currentTimeMillis()) {
+        _koalaForegroundEvents.tryEmit(timestampMs)
     }
 
     fun isConnected(): Boolean = serviceRef?.get() != null

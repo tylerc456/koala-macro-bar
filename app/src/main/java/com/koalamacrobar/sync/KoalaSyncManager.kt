@@ -255,6 +255,48 @@ object KoalaSyncManager {
         }
     }
 
+    fun writeHaloBackground(
+        context: Context,
+        onComplete: (HaloBgWriteResult) -> Unit = {}
+    ): Boolean {
+        if (coordinator.isBusy) return false
+        val appContext = context.applicationContext
+        val syncPrefs = KoalaSyncPreferences(appContext)
+        val grant = syncPrefs.loadGrant()
+        if (grant == null) {
+            appendLog(appContext, "Halo bg skipped: grant the Koala folder first.")
+            onComplete(HaloBgWriteResult.Failure("Grant the Koala folder first."))
+            return false
+        }
+        val treeUri = Uri.parse(grant.treeUri)
+        if (findPersistedPermission(appContext, treeUri) == null) {
+            appendLog(appContext, "Halo bg skipped: persisted URI permission was lost.")
+            onComplete(HaloBgWriteResult.Failure("Persisted Koala folder permission was lost. Re-grant first."))
+            return false
+        }
+
+        return coordinator.launchOperation(
+            scope = managerScope,
+            kind = KoalaSyncOperationKind.HALO_BG_WRITE,
+            label = "Writing Koala halo bg.png…",
+            onError = { error ->
+                val msg = describeThrowable(error)
+                appendLog(appContext, "Halo bg failed: $msg")
+                onComplete(HaloBgWriteResult.Failure(msg))
+            }
+        ) {
+            val result = withContext(Dispatchers.IO) {
+                val rootFolder = SafKoalaRootFolder(appContext, treeUri, grant.treeName)
+                KoalaHaloBgWriter(
+                    rootFolder = rootFolder,
+                    pngBytesProvider = { KoalaHaloBgRenderer.renderPngBytes() },
+                    log = { line -> syncPrefs.appendLog(line) }
+                ).writeHaloBg()
+            }
+            onComplete(result)
+        }
+    }
+
     fun resetGrant(context: Context): Boolean {
         if (coordinator.isBusy) return false
         val appContext = context.applicationContext

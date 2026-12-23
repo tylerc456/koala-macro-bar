@@ -1,0 +1,211 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@drawable/bg_pad_menu_surface"
+    android:orientation="vertical"
+    android:padding="12dp">
+
+    <!-- Header -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/pad_menu_title"
+                android:textColor="#F8FAFC"
+                android:textSize="13.5sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvPadMenuSubtitle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="1dp"
+                android:textColor="#94A3B8"
+                android:textSize="10.5sp" />
+        </LinearLayout>
+
+        <Button
+            android:id="@+id/btnPadMenuClose"
+            android:layout_width="28dp"
+            android:layout_height="28dp"
+            android:background="@drawable/bg_tool_btn"
+            android:contentDescription="@string/cd_pad_menu_close"
+            android:minHeight="0dp"
+            android:minWidth="0dp"
+            android:padding="0dp"
+            android:text="✕"
+            android:textColor="#CBD5E1"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <!-- Primary Commands -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/btnPadMenuSyncNow"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_marginEnd="6dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_sync_btn"
+            android:minHeight="0dp"
+            android:text="@string/pad_menu_sync_now"
+            android:textAllCaps="true"
+            android:textColor="#ECFEFF"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/btnPadMenuAskVoice"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_ask_btn"
+            android:minHeight="0dp"
+            android:text="@string/pad_menu_ask_voice"
+            android:textAllCaps="true"
+            android:textColor="#EEF2FF"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/btnPadMenuExplore"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_marginEnd="6dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_explore_btn"
+            android:minHeight="0dp"
+            android:text="@string/pad_menu_explore"
+            android:textAllCaps="true"
+            android:textColor="#ECFDF5"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/btnPadMenuStop"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_stop_btn_active"
+            android:minHeight="0dp"
+            android:text="@string/pad_menu_stop"
+            android:textAllCaps="true"
+            android:textColor="#FFFFFF"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <!-- Optional custom macros container (populated only if visible macros exist) -->
+    <LinearLayout
+        android:id="@+id/padMenuMacrosContainer"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:orientation="vertical"
+        android:visibility="gone" />
+
+    <!-- Toggle & Utility Items -->
+    <Button
+        android:id="@+id/btnPadMenuToggleAutoReload"
+        android:layout_width="match_parent"
+        android:layout_height="34dp"
+        android:layout_marginTop="8dp"
+        android:background="@drawable/bg_tool_btn"
+        android:gravity="center_vertical|start"
+        android:minHeight="0dp"
+        android:paddingHorizontal="10dp"
+        android:textAllCaps="false"
+        android:textColor="#E2E8F0"
+        android:textSize="11.5sp" />
+
+    <Button
+        android:id="@+id/btnPadMenuToggleTransparency"
+        android:layout_width="match_parent"
+        android:layout_height="34dp"
+        android:layout_marginTop="5dp"
+        android:background="@drawable/bg_tool_btn"
+        android:gravity="center_vertical|start"
+        android:minHeight="0dp"
+        android:paddingHorizontal="10dp"
+        android:textAllCaps="false"
+        android:textColor="#E2E8F0"
+        android:textSize="11.5sp" />
+
+    <Button
+        android:id="@+id/btnPadMenuResetPosition"
+        android:layout_width="match_parent"
+        android:layout_height="34dp"
+        android:layout_marginTop="5dp"
+        android:background="@drawable/bg_tool_btn"
+        android:gravity="center_vertical|start"
+        android:minHeight="0dp"
+        android:paddingHorizontal="10dp"
+        android:text="@string/pad_menu_reset_position"
+        android:textAllCaps="false"
+        android:textColor="#E2E8F0"
+        android:textSize="11.5sp" />
+
+    <Button
+        android:id="@+id/btnPadMenuCalibrate"
+        android:layout_width="match_parent"
+        android:layout_height="34dp"
+        android:layout_marginTop="5dp"
+        android:background="@drawable/bg_tool_btn"
+        android:gravity="center_vertical|start"
+        android:minHeight="0dp"
+        android:paddingHorizontal="10dp"
+        android:text="@string/pad_menu_calibration"
+        android:textAllCaps="false"
+        android:textColor="#CBD5E1"
+        android:textSize="11.5sp" />
+
+    <Button
+        android:id="@+id/btnPadMenuOpenApp"
+        android:layout_width="match_parent"
+        android:layout_height="36dp"
+        android:layout_marginTop="8dp"
+        android:background="@drawable/bg_macro_btn"
+        android:minHeight="0dp"
+        android:text="@string/pad_menu_open_app"
+        android:textAllCaps="false"
+        android:textColor="#F8FAFC"
+        android:textSize="12sp"
+        android:textStyle="bold" />
+
+    <Button
+        android:id="@+id/btnPadMenuCloseOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="32dp"
+        android:layout_marginTop="5dp"
+        android:background="@drawable/bg_tool_btn"
+        android:minHeight="0dp"
+        android:text="@string/pad_menu_close_pad"
+        android:textAllCaps="false"
+        android:textColor="#FCA5A5"
+        android:textSize="11sp" />
+</LinearLayout>

@@ -275,6 +275,20 @@
                 android:textColor="#CBD5E1"
                 android:textSize="11.5sp" />
 
+            <!-- Write Koala Bank A pad0 Halo bg.png -->
+            <androidx.appcompat.widget.AppCompatButton
+                android:id="@+id/btnKoalaWriteHaloBg"
+                android:layout_width="match_parent"
+                android:layout_height="36dp"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_tool_btn"
+                android:minHeight="0dp"
+                android:text="@string/btn_koala_write_halo_bg"
+                android:textAllCaps="false"
+                android:textColor="#FDE047"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
             <!-- Probe result -->
             <TextView
                 android:layout_width="wrap_content"

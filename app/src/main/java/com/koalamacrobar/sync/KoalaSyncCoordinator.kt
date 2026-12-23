@@ -13,7 +13,8 @@ import java.util.concurrent.atomic.AtomicLong
 enum class KoalaSyncOperationKind {
     GRANT_RESOLVE,
     WRITE_PROBE,
-    SONG_SYNC
+    SONG_SYNC,
+    HALO_BG_WRITE
 }
 
 /** Shared reactive UI state observed by both MainActivity and FloatingOverlayService. */

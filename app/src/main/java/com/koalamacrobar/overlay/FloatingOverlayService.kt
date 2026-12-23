@@ -1,6 +1,8 @@
 package com.koalamacrobar.overlay
 
 import android.Manifest
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -12,17 +14,18 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
+import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.provider.Settings
-import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
-import android.widget.Button
-import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
@@ -31,7 +34,6 @@ import androidx.core.content.ContextCompat
 import com.koalamacrobar.BuildConfig
 import com.koalamacrobar.MainActivity
 import com.koalamacrobar.R
-import com.koalamacrobar.data.MacroConfig
 import com.koalamacrobar.data.MacroDefinition
 import com.koalamacrobar.data.MacroRepository
 import com.koalamacrobar.explore.AndroidVoiceRecorder
@@ -43,23 +45,27 @@ import com.koalamacrobar.explore.ExploreSessionManager
 import com.koalamacrobar.explore.ExploreState
 import com.koalamacrobar.explore.GoogleDriveBridgeClient
 import com.koalamacrobar.explore.VoiceAskCoordinator
-import com.koalamacrobar.explore.VoiceAskPanelState
+import com.koalamacrobar.explore.VoiceAskJsonCodec
 import com.koalamacrobar.explore.VoiceAskUploader
 import com.koalamacrobar.service.AccessibilityKoalaUiDriver
 import com.koalamacrobar.service.MacroExecutionBridge
 import com.koalamacrobar.service.MacroRunState
 import com.koalamacrobar.sync.AutoReloadDecision
 import com.koalamacrobar.sync.AutoReloadPlan
+import com.koalamacrobar.sync.DriveInstructionsUploadTarget
+import com.koalamacrobar.sync.DriveKoalaSongSource
 import com.koalamacrobar.sync.KoalaAutoReloadPlanner
 import com.koalamacrobar.sync.KoalaReloadResult
 import com.koalamacrobar.sync.KoalaSongReloadRunner
+import com.koalamacrobar.sync.KoalaSyncConstants
 import com.koalamacrobar.sync.KoalaSyncManager
 import com.koalamacrobar.sync.KoalaSyncOutcomeEvent
 import com.koalamacrobar.sync.KoalaSyncPreferences
 import com.koalamacrobar.sync.KoalaSyncStartResult
-import com.koalamacrobar.sync.KoalaSyncUiState
 import com.koalamacrobar.update.UpdateReleaseParser
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -80,41 +86,56 @@ import kotlin.math.roundToInt
 class FloatingOverlayService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private lateinit var windowManager: WindowManager
     private lateinit var repository: MacroRepository
     private lateinit var explorePrefs: ExplorePreferences
     private lateinit var driveAuthManager: DriveAuthManager
     private lateinit var pillPrefs: PillPreferences
+    private lateinit var padPrefs: InstructionsPadPreferences
     private lateinit var koalaSyncPrefs: KoalaSyncPreferences
 
+    // Single floating Koala INSTRUCTIONS pad views
     private var rootView: View? = null
-    private var pillContainer: View? = null
-    private var minimizedBubble: View? = null
-    private var macroButtonsScroll: View? = null
-    private var macroButtonsContainer: LinearLayout? = null
-    private var statusBadge: TextView? = null
-    private var askButton: Button? = null
-    private var syncButton: Button? = null
-    private var exploreButton: Button? = null
-    private var stopButton: Button? = null
-    private var calibrateButton: View? = null
-    private var minimizeButton: View? = null
-    private var accessibilityDot: View? = null
+    private var padRootContainer: View? = null
+    private var padGlowRing: View? = null
+    private var padStatusDot: View? = null
+    private var padTopBadge: TextView? = null
+    private var padWaveformView: KoalaPadWaveformView? = null
+    private var padLabelView: TextView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
+    private var glowAnimator: ObjectAnimator? = null
+    private var currentGlowMode: GlowMode = GlowMode.NONE
 
-    private var isMinimized: Boolean = false
+    private var instructionsPadController: InstructionsPadController? = null
+    private var padMenuController: InstructionsPadMenuController? = null
+    private var padErrorController: InstructionsPadErrorController? = null
+
     private var isMicForegroundActive: Boolean = false
     private var isDestroying: Boolean = false
     private var calibrationController: CalibrationOverlayController? = null
     private var syncStatusController: SyncStatusOverlayController? = null
     private var trackingOverlaySync: Boolean = false
+    private var padOwnsCurrentSync: Boolean = false
     private var pendingForceReload: Boolean = false
     private var autoReloadJob: Job? = null
     private var isAutoReloading: Boolean = false
     private var voiceAskOverlayController: VoiceAskOverlayController? = null
     private var voiceAskCoordinator: VoiceAskCoordinator? = null
     private var voiceAskStateJob: Job? = null
+
+    private enum class GlowMode { NONE, IDLE, RECORDING, WORKING, READY }
+
+    private sealed interface AwaitSyncResult {
+        data class Completed(val event: KoalaSyncOutcomeEvent.Completed) : AwaitSyncResult
+        data class Blocked(
+            val title: String,
+            val message: String,
+            val focusDriveAuth: Boolean
+        ) : AwaitSyncResult
+        data class Failed(val message: String) : AwaitSyncResult
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -123,6 +144,7 @@ class FloatingOverlayService : Service() {
         explorePrefs = ExplorePreferences(this)
         driveAuthManager = DriveAuthManager(this, explorePrefs)
         pillPrefs = PillPreferences(this)
+        padPrefs = InstructionsPadPreferences(this)
         koalaSyncPrefs = KoalaSyncPreferences(this)
         ensureNotificationChannel()
     }
@@ -149,7 +171,8 @@ class FloatingOverlayService : Service() {
         _isRunning.value = true
 
         if (rootView == null) {
-            attachFloatingPill()
+            ensureInstructionsPadController()
+            attachFloatingPad()
             observeFlows()
         }
 
@@ -157,8 +180,6 @@ class FloatingOverlayService : Service() {
             ACTION_START_CALIBRATION -> openCalibrationMode()
             ACTION_RELOAD_MACROS -> {
                 repository.reload()
-                applyOptionalButtonVisibility(pillPrefs.currentVisibility())
-                renderMacroButtons(repository.currentConfig, MacroExecutionBridge.runState.value)
             }
             ACTION_START_VOICE_ASK -> {
                 ensureVoiceAskCoordinator().openAndStartRecording()
@@ -166,6 +187,13 @@ class FloatingOverlayService : Service() {
             ACTION_VOICE_ASK_MIC_DENIED -> {
                 val permanentlyDenied = intent?.getBooleanExtra(EXTRA_PERMANENTLY_DENIED, false) ?: false
                 ensureVoiceAskCoordinator().notifyMicPermissionDenied(permanentlyDenied)
+            }
+            ACTION_PAD_MIC_GRANTED -> {
+                ensureInstructionsPadController().onMicPermissionGranted()
+            }
+            ACTION_PAD_MIC_DENIED -> {
+                val permanentlyDenied = intent?.getBooleanExtra(EXTRA_PERMANENTLY_DENIED, false) ?: false
+                ensureInstructionsPadController().onMicPermissionDenied(permanentlyDenied)
             }
         }
 
@@ -176,8 +204,15 @@ class FloatingOverlayService : Service() {
 
     override fun onDestroy() {
         isDestroying = true
+        stopGlowAnimation()
         cancelAutoReload()
         teardownVoiceAsk()
+        instructionsPadController?.destroy()
+        instructionsPadController = null
+        padMenuController?.dismiss()
+        padMenuController = null
+        padErrorController?.dismissPopup()
+        padErrorController = null
         calibrationController?.dismiss()
         calibrationController = null
         syncStatusController?.dismiss()
@@ -253,23 +288,156 @@ class FloatingOverlayService : Service() {
         }
     }
 
-    @SuppressLint("InflateParams", "ClickableViewAccessibility")
-    private fun attachFloatingPill() {
-        val inflater = LayoutInflater.from(this)
-        val view = inflater.inflate(R.layout.overlay_macro_pill, null)
+    // ---- Floating INSTRUCTIONS Pad setup ------------------------------------------------
 
-        pillContainer = view.findViewById(R.id.pillExpandedContainer)
-        minimizedBubble = view.findViewById(R.id.pillMinimizedBubble)
-        macroButtonsScroll = view.findViewById(R.id.macroButtonsScroll)
-        macroButtonsContainer = view.findViewById(R.id.macroButtonsContainer)
-        statusBadge = view.findViewById(R.id.tvPillStatus)
-        askButton = view.findViewById(R.id.btnPillAsk)
-        syncButton = view.findViewById(R.id.btnPillSync)
-        exploreButton = view.findViewById(R.id.btnPillExplore)
-        stopButton = view.findViewById(R.id.btnPillStop)
-        calibrateButton = view.findViewById(R.id.btnPillCalibrate)
-        minimizeButton = view.findViewById(R.id.btnPillMinimize)
-        accessibilityDot = view.findViewById(R.id.viewA11yDot)
+    private fun ensureInstructionsPadController(): InstructionsPadController {
+        val existing = instructionsPadController
+        if (existing != null) return existing
+
+        val appVersion = UpdateReleaseParser.formatInstalledVersion(
+            versionName = BuildConfig.VERSION_NAME,
+            buildNumber = BuildConfig.BUILD_NUMBER,
+            commitSha = BuildConfig.COMMIT_SHA
+        )
+        val padDriveClient = GoogleDriveBridgeClient(
+            tokenProvider = driveAuthManager,
+            retryPolicy = DriveRetryPolicy(
+                maxAttempts = 3,
+                initialBackoffMs = 1_000L,
+                maxBackoffMs = 3_000L,
+                jitterRatio = 0.1
+            ),
+            httpClient = GoogleDriveBridgeClient.defaultHttpClient().newBuilder()
+                .callTimeout(30, TimeUnit.SECONDS)
+                .build()
+        )
+        val voiceAskUploader = VoiceAskUploader(
+            drive = padDriveClient,
+            screenshotCapture = { outputFile ->
+                if (MacroExecutionBridge.isConnected()) {
+                    MacroExecutionBridge.captureScreenshot(outputFile)
+                } else {
+                    Result.failure(IllegalStateException("Accessibility service is not connected."))
+                }
+            },
+            tempDir = File(cacheDir, "pad_voice_screenshots"),
+            appVersion = appVersion
+        )
+        val inboxTarget = DriveInstructionsUploadTarget(
+            driveClient = padDriveClient,
+            bridgeFolderId = KoalaSyncConstants.AGENT_BRIDGE_FOLDER_ID,
+            inboxFolderName = KoalaSyncConstants.INSTRUCTIONS_INBOX_FOLDER_NAME
+        )
+        val padUploader = InstructionsPadUploader(
+            voiceAskUploader = voiceAskUploader,
+            inboxTarget = inboxTarget,
+            tempDir = File(cacheDir, "pad_instructions_upload"),
+            deviceName = buildDeviceLabel(),
+            appVersion = appVersion
+        )
+        val songSource = DriveKoalaSongSource(
+            driveClient = padDriveClient,
+            folderId = KoalaSyncConstants.AGENT_BRIDGE_FOLDER_ID,
+            tokenProvider = driveAuthManager
+        )
+
+        val controller = InstructionsPadController(
+            scope = serviceScope,
+            recorder = AndroidVoiceRecorder(this),
+            uploader = padUploader,
+            storageDir = File(filesDir, "instructions_pad"),
+            hasMicPermission = {
+                ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+            },
+            isDriveConfigured = { driveAuthManager.isSignedInWithRequiredScopes() },
+            getBridgeFolderId = { explorePrefs.bridgeFolderId },
+            runPreRecordSync = { onPhase ->
+                runPadPreRecordSync(onPhase)
+            },
+            runReadySyncAndReload = { onPhase ->
+                runPadReadySyncAndReload(onPhase)
+            },
+            listDriveSongs = {
+                runCatching { songSource.listSongs() }
+            },
+            getSyncedRecords = {
+                val folderKey = koalaSyncPrefs.loadGrant()?.folderKey
+                if (folderKey != null) koalaSyncPrefs.records(folderKey) else emptyList()
+            },
+            onAcquireMicForeground = { startAsForeground(includeMicrophone = true) },
+            onReleaseMicForeground = {
+                if (isMicForegroundActive && !isDestroying) {
+                    startAsForeground(includeMicrophone = false)
+                }
+            },
+            onBeforeScreenshot = {
+                withContext(Dispatchers.Main.immediate) {
+                    setPadTemporarilyHidden(true)
+                    delay(80L)
+                }
+            },
+            onAfterScreenshot = {
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    setPadTemporarilyHidden(false)
+                }
+            },
+            onStartExplorePolling = { result ->
+                if (MacroExecutionBridge.isConnected()) {
+                    ExploreForegroundService.startPreparedSession(
+                        context = this,
+                        sessionFolder = result.sessionFolder,
+                        initialStepAlreadyUploaded = result.screenshotUploaded,
+                        screenWidth = result.screenWidth,
+                        screenHeight = result.screenHeight
+                    )
+                }
+            },
+            onStopExplorePolling = {
+                if (ExploreSessionManager.isRunning.value) {
+                    ExploreForegroundService.stop(this)
+                }
+            },
+            onShowErrorDetail = { error ->
+                padMenuController?.dismiss()
+                padErrorController?.show(error)
+            },
+            onRequestMicPermission = {
+                MainActivity.launchMicPermissionRequest(
+                    context = this,
+                    forInstructionsPad = true
+                )
+            },
+            onOpenDriveSetup = { openDashboard(MainActivity.SECTION_DRIVE_AUTH) },
+            onOpenSyncSetup = { openDashboard(MainActivity.SECTION_KOALA_SYNC) },
+            onStillWorkingFeedback = {
+                Toast.makeText(
+                    this,
+                    "Mark is still working — no updated song in Drive yet.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onStatusLog = { summary ->
+                explorePrefs.lastVoiceAskSummary = summary
+                KoalaSyncManager.appendLog(this, summary)
+            }
+        )
+        instructionsPadController = controller
+        return controller
+    }
+
+    @SuppressLint("InflateParams", "ClickableViewAccessibility")
+    private fun attachFloatingPad() {
+        val inflater = LayoutInflater.from(this)
+        val view = inflater.inflate(R.layout.overlay_instructions_pad, null)
+
+        padRootContainer = view.findViewById(R.id.padRootContainer)
+        padGlowRing = view.findViewById(R.id.padGlowRing)
+        padStatusDot = view.findViewById(R.id.padStatusDot)
+        padTopBadge = view.findViewById(R.id.tvPadTopBadge)
+        padWaveformView = view.findViewById(R.id.padWaveformView)
+        padLabelView = view.findViewById(R.id.tvPadLabel)
+
         syncStatusController = SyncStatusOverlayController(
             context = this,
             windowManager = windowManager,
@@ -277,104 +445,161 @@ class FloatingOverlayService : Service() {
             isExploreBannerShowing = { ExploreSessionManager.isRunning.value }
         )
 
+        padMenuController = InstructionsPadMenuController(
+            context = this,
+            windowManager = windowManager,
+            onSyncNow = { handleSyncButtonClick(forceReload = false) },
+            onAskVoice = { handleAskButtonClick() },
+            onExplore = { handleExploreToggleFromMenu() },
+            onStop = { handleGlobalStop() },
+            onToggleAutoReload = { toggleAutoReloadSetting() },
+            onToggleTransparency = { toggleIdleTransparencySetting() },
+            onResetPosition = { resetPadPositionToDefault() },
+            onCalibrate = { openCalibrationMode() },
+            onRunMacro = { macro -> triggerMacro(macro) },
+            onOpenApp = { openDashboard() },
+            onCloseOverlay = { stopEverythingAndSelf() }
+        )
+
+        padErrorController = InstructionsPadErrorController(
+            context = this,
+            windowManager = windowManager,
+            onRetry = { instructionsPadController?.retryFromError() },
+            onRecordAnyway = { instructionsPadController?.recordAnywayFromError() },
+            onDismissError = { instructionsPadController?.dismissError() }
+        )
+
+        val bounds = windowManager.currentWindowMetrics.bounds
         val density = resources.displayMetrics.density
+        val defaultRect = PadGeometry.defaultRect(
+            screenWidth = bounds.width(),
+            screenHeight = bounds.height(),
+            density = density
+        )
+        val savedPos = padPrefs.loadSavedPosition()
+        val (startX, startY) = if (savedPos != null) {
+            PadGeometry.clampPosition(
+                x = savedPos.first,
+                y = savedPos.second,
+                padWidth = defaultRect.width,
+                padHeight = defaultRect.height,
+                screenWidth = bounds.width(),
+                screenHeight = bounds.height()
+            )
+        } else {
+            defaultRect.x to defaultRect.y
+        }
+
         val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            defaultRect.width,
+            defaultRect.height,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (12f * density).roundToInt()
-            y = (180f * density).roundToInt()
+            x = startX
+            y = startY
         }
 
-        val dragHandle = view.findViewById<View>(R.id.pillDragHandle)
-        attachDragListener(dragHandle, view, params, onClick = null)
-
-        minimizedBubble?.let { bubble ->
-            attachDragListener(bubble, view, params) {
-                setMinimized(false)
-            }
-        }
-
-        minimizeButton?.setOnClickListener {
-            setMinimized(true)
-        }
-
-        calibrateButton?.setOnClickListener {
-            openCalibrationMode()
-        }
-
-        askButton?.setOnClickListener {
-            handleAskButtonClick()
-        }
-
-        syncButton?.setOnClickListener {
-            handleSyncButtonClick(forceReload = false)
-        }
-
-        syncButton?.setOnLongClickListener {
-            handleSyncButtonClick(forceReload = true)
-            true
-        }
-
-        exploreButton?.setOnClickListener {
-            handleExploreButtonClick()
-        }
-
-        stopButton?.setOnClickListener {
-            cancelAutoReload()
-            voiceAskCoordinator?.cancel()
-            MacroExecutionBridge.stopMacro()
-            ExploreForegroundService.stop(this)
-        }
-
-        applyOptionalButtonVisibility(pillPrefs.currentVisibility())
+        attachPadTouchHandler(view, params)
 
         windowManager.addView(view, params)
         rootView = view
         layoutParams = params
 
-        renderMacroButtons(repository.currentConfig, MacroExecutionBridge.runState.value)
-        renderSyncControls(KoalaSyncManager.uiState.value)
-        renderStatusControls(
-            MacroExecutionBridge.runState.value,
-            ExploreSessionManager.state.value,
-            KoalaSyncManager.uiState.value
-        )
         renderAccessibilityDot(MacroExecutionBridge.serviceConnected.value)
+        renderPadState(instructionsPadController?.state?.value ?: InstructionsPadState.Idle)
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachPadTouchHandler(
+        padView: View,
+        params: WindowManager.LayoutParams
+    ) {
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        val longPressTimeoutMs = ViewConfiguration.getLongPressTimeout().toLong()
+        var initialX = 0
+        var initialY = 0
+        var downRawX = 0f
+        var downRawY = 0f
+        var dragging = false
+        var longPressTriggered = false
+
+        val longPressRunnable = Runnable {
+            if (!dragging) {
+                longPressTriggered = true
+                padView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                openLongPressMenu()
+            }
+        }
+
+        padView.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    initialX = params.x
+                    initialY = params.y
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    dragging = false
+                    longPressTriggered = false
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    mainHandler.postDelayed(longPressRunnable, longPressTimeoutMs)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (longPressTriggered) return@setOnTouchListener true
+                    val dx = (event.rawX - downRawX).roundToInt()
+                    val dy = (event.rawY - downRawY).roundToInt()
+                    if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                        dragging = true
+                        mainHandler.removeCallbacks(longPressRunnable)
+                    }
+                    if (dragging) {
+                        val bounds = windowManager.currentWindowMetrics.bounds
+                        val padW = padView.width.takeIf { it > 0 } ?: params.width
+                        val padH = padView.height.takeIf { it > 0 } ?: params.height
+                        val (clampedX, clampedY) = PadGeometry.clampPosition(
+                            x = initialX + dx,
+                            y = initialY + dy,
+                            padWidth = padW,
+                            padHeight = padH,
+                            screenWidth = bounds.width(),
+                            screenHeight = bounds.height()
+                        )
+                        params.x = clampedX
+                        params.y = clampedY
+                        runCatching { windowManager.updateViewLayout(padView, params) }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    if (dragging) {
+                        padPrefs.savePosition(params.x, params.y)
+                    } else if (!longPressTriggered) {
+                        padMenuController?.dismiss()
+                        instructionsPadController?.onPadTapped()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    true
+                }
+                else -> false
+            }
+        }
     }
 
     private fun observeFlows() {
         serviceScope.launch {
-            repository.configFlow.collectLatest { config ->
-                renderMacroButtons(config, MacroExecutionBridge.runState.value)
-            }
-        }
-
-        serviceScope.launch {
-            MacroExecutionBridge.runState.collectLatest { state ->
-                renderStatusControls(state, ExploreSessionManager.state.value, KoalaSyncManager.uiState.value)
-                renderMacroButtons(repository.currentConfig, state)
-            }
-        }
-
-        serviceScope.launch {
-            ExploreSessionManager.state.collectLatest { exploreState ->
-                renderStatusControls(MacroExecutionBridge.runState.value, exploreState, KoalaSyncManager.uiState.value)
-            }
-        }
-
-        serviceScope.launch {
-            ExploreSessionManager.isAskLaunching.collectLatest {
-                renderStatusControls(
-                    MacroExecutionBridge.runState.value,
-                    ExploreSessionManager.state.value,
-                    KoalaSyncManager.uiState.value
-                )
+            instructionsPadController?.state?.collectLatest { state ->
+                renderPadState(state)
+                if (state !is InstructionsPadState.Error) {
+                    padErrorController?.dismissPopup()
+                }
             }
         }
 
@@ -385,18 +610,32 @@ class FloatingOverlayService : Service() {
         }
 
         serviceScope.launch {
-            var lastIsSyncing: Boolean? = null
-            KoalaSyncManager.uiState.collectLatest { syncState ->
-                renderSyncControls(syncState)
-                if (lastIsSyncing != syncState.isSyncing) {
-                    lastIsSyncing = syncState.isSyncing
-                    renderStatusControls(
-                        MacroExecutionBridge.runState.value,
-                        ExploreSessionManager.state.value,
-                        syncState
-                    )
+            MacroExecutionBridge.koalaForegroundEvents.collect {
+                instructionsPadController?.onKoalaForegrounded()
+            }
+        }
+
+        serviceScope.launch {
+            ExploreSessionManager.state.collectLatest {
+                renderPadState(instructionsPadController?.state?.value ?: InstructionsPadState.Idle)
+            }
+        }
+
+        serviceScope.launch {
+            MacroExecutionBridge.runState.collectLatest { state ->
+                if (state is MacroRunState.Error) {
+                    Toast.makeText(this@FloatingOverlayService, state.message, Toast.LENGTH_SHORT).show()
                 }
-                if (trackingOverlaySync && syncState.isSyncing && calibrationController?.isShowing != true) {
+            }
+        }
+
+        serviceScope.launch {
+            KoalaSyncManager.uiState.collectLatest { syncState ->
+                if (trackingOverlaySync &&
+                    !padOwnsCurrentSync &&
+                    syncState.isSyncing &&
+                    calibrationController?.isShowing != true
+                ) {
                     syncStatusController?.showSyncing(
                         syncState.progressDetail ?: getString(R.string.btn_koala_syncing)
                     )
@@ -406,6 +645,7 @@ class FloatingOverlayService : Service() {
 
         serviceScope.launch {
             KoalaSyncManager.outcomeEvents.collect { event ->
+                if (padOwnsCurrentSync) return@collect
                 val wasOverlaySync = trackingOverlaySync
                 val canShowOverlay = calibrationController?.isShowing != true
                 when (event) {
@@ -444,101 +684,435 @@ class FloatingOverlayService : Service() {
         }
     }
 
-    private fun applyOptionalButtonVisibility(visibility: PillButtonVisibility) {
-        val showCal = visibility.showCalibrate
-        val calView = calibrateButton
-        val calChanged = calView != null && (calView.visibility == View.VISIBLE) != showCal
-        calView?.visibility = if (showCal) View.VISIBLE else View.GONE
+    // ---- Pad rendering ------------------------------------------------------------------
 
-        val minimize = minimizeButton
-        val lp = minimize?.layoutParams as? LinearLayout.LayoutParams
-        if (minimize != null && lp != null) {
-            val density = resources.displayMetrics.density
-            val targetWidth = if (showCal) {
-                (24 * density).roundToInt()
-            } else {
-                LinearLayout.LayoutParams.MATCH_PARENT
-            }
-            if (lp.width != targetWidth) {
-                lp.width = targetWidth
-                minimize.layoutParams = lp
-            }
-        }
+    private fun renderPadState(state: InstructionsPadState) {
+        val container = padRootContainer ?: return
+        val label = padLabelView ?: return
+        val topBadge = padTopBadge ?: return
+        val waveform = padWaveformView ?: return
 
-        if (calChanged) {
-            refreshOverlayLayout()
+        val exploring = ExploreSessionManager.state.value is ExploreState.Running
+
+        when (state) {
+            is InstructionsPadState.Idle -> {
+                container.setBackgroundResource(R.drawable.bg_pad_idle)
+                label.text = getString(R.string.pad_label_instructions)
+                label.setTextColor(0xFF1C1917.toInt())
+                topBadge.text = if (exploring) "EXP" else ""
+                topBadge.setTextColor(0xFF422006.toInt())
+                waveform.setMode(KoalaPadWaveformView.Mode.IDLE)
+                container.alpha = if (padPrefs.semiTransparentIdle) {
+                    InstructionsPadConstants.SEMI_TRANSPARENT_IDLE_ALPHA
+                } else {
+                    1.0f
+                }
+                setGlowMode(GlowMode.IDLE)
+            }
+            is InstructionsPadState.SyncingBeforeRecord -> {
+                container.setBackgroundResource(R.drawable.bg_pad_syncing)
+                label.text = getString(R.string.pad_label_syncing)
+                label.setTextColor(0xFFE0F2FE.toInt())
+                topBadge.text = "SYNC"
+                topBadge.setTextColor(0xFF7DD3FC.toInt())
+                waveform.setMode(KoalaPadWaveformView.Mode.SYNCING)
+                container.alpha = 1.0f
+                setGlowMode(GlowMode.NONE)
+            }
+            is InstructionsPadState.Recording -> {
+                container.setBackgroundResource(R.drawable.bg_pad_recording)
+                label.text = getString(R.string.pad_label_recording)
+                label.setTextColor(0xFFFFFFFF.toInt())
+                topBadge.text = VoiceAskJsonCodec.formatDuration(state.elapsedMs)
+                topBadge.setTextColor(0xFFFEE2E2.toInt())
+                waveform.setMode(KoalaPadWaveformView.Mode.RECORDING)
+                waveform.pushAmplitude(state.amplitude)
+                container.alpha = 1.0f
+                setGlowMode(GlowMode.RECORDING)
+            }
+            is InstructionsPadState.Uploading -> {
+                container.setBackgroundResource(R.drawable.bg_pad_uploading)
+                label.text = getString(R.string.pad_label_uploading)
+                label.setTextColor(0xFFE0E7FF.toInt())
+                topBadge.text = VoiceAskJsonCodec.formatDuration(state.durationMs)
+                topBadge.setTextColor(0xFFC7D2FE.toInt())
+                waveform.setMode(KoalaPadWaveformView.Mode.SYNCING)
+                container.alpha = 1.0f
+                setGlowMode(GlowMode.NONE)
+            }
+            is InstructionsPadState.Working -> {
+                container.setBackgroundResource(R.drawable.bg_pad_working)
+                label.text = getString(R.string.pad_label_working)
+                label.setTextColor(0xFFF5F3FF.toInt())
+                topBadge.text = when {
+                    state.checkingNow -> "CHK"
+                    exploring -> "EXP"
+                    else -> ""
+                }
+                topBadge.setTextColor(0xFFC4B5FD.toInt())
+                waveform.setMode(KoalaPadWaveformView.Mode.WORKING)
+                container.alpha = 1.0f
+                setGlowMode(GlowMode.WORKING)
+            }
+            is InstructionsPadState.Ready -> {
+                container.setBackgroundResource(R.drawable.bg_pad_ready)
+                label.text = getString(R.string.pad_label_ready)
+                label.setTextColor(0xFFFFFFFF.toInt())
+                topBadge.text = if (state.changedSongNames.size > 1) {
+                    "${state.changedSongNames.size} NEW"
+                } else {
+                    "NEW"
+                }
+                topBadge.setTextColor(0xFFFEF08A.toInt())
+                waveform.setMode(KoalaPadWaveformView.Mode.READY)
+                container.alpha = 1.0f
+                setGlowMode(GlowMode.READY)
+            }
+            is InstructionsPadState.SyncingAndReloading -> {
+                container.setBackgroundResource(R.drawable.bg_pad_syncing)
+                label.text = getString(
+                    if (state.isReloading) R.string.pad_label_reloading else R.string.pad_label_syncing
+                )
+                label.setTextColor(0xFFE0F2FE.toInt())
+                topBadge.text = if (state.isReloading) "LOAD" else "SYNC"
+                topBadge.setTextColor(0xFF7DD3FC.toInt())
+                waveform.setMode(KoalaPadWaveformView.Mode.SYNCING)
+                container.alpha = 1.0f
+                setGlowMode(GlowMode.NONE)
+            }
+            is InstructionsPadState.Error -> {
+                container.setBackgroundResource(R.drawable.bg_pad_error)
+                label.text = getString(R.string.pad_label_error)
+                label.setTextColor(0xFFFFEDD5.toInt())
+                topBadge.text = "ERR"
+                topBadge.setTextColor(0xFFFDBA74.toInt())
+                waveform.setMode(KoalaPadWaveformView.Mode.ERROR)
+                container.alpha = 1.0f
+                setGlowMode(GlowMode.NONE)
+            }
         }
     }
 
-    private fun renderMacroButtons(config: MacroConfig, runState: MacroRunState) {
-        val container = macroButtonsContainer ?: return
-        val scroll = macroButtonsScroll
-        container.removeAllViews()
+    private fun setGlowMode(mode: GlowMode) {
+        if (currentGlowMode == mode) return
+        currentGlowMode = mode
+        stopGlowAnimation()
 
-        val visibleMacros = pillPrefs.currentVisibility().visibleMacros(config.macros)
-        if (visibleMacros.isEmpty()) {
-            val visibilityChanged = scroll != null && scroll.visibility != View.GONE
-            scroll?.visibility = View.GONE
-            if (visibilityChanged) {
-                refreshOverlayLayout()
+        val ring = padGlowRing ?: return
+        when (mode) {
+            GlowMode.NONE -> {
+                ring.alpha = 0f
             }
-            return
+            GlowMode.IDLE -> {
+                startPulseAnimator(ring, fromAlpha = 0.05f, toAlpha = 0.40f, durationMs = 1_800L)
+            }
+            GlowMode.RECORDING -> {
+                startPulseAnimator(ring, fromAlpha = 0.18f, toAlpha = 0.85f, durationMs = 520L)
+            }
+            GlowMode.WORKING -> {
+                startPulseAnimator(ring, fromAlpha = 0.10f, toAlpha = 0.50f, durationMs = 1_200L)
+            }
+            GlowMode.READY -> {
+                startPulseAnimator(ring, fromAlpha = 0.35f, toAlpha = 1.0f, durationMs = 600L)
+            }
+        }
+    }
+
+    private fun startPulseAnimator(
+        target: View,
+        fromAlpha: Float,
+        toAlpha: Float,
+        durationMs: Long
+    ) {
+        glowAnimator = ObjectAnimator.ofFloat(target, View.ALPHA, fromAlpha, toAlpha).apply {
+            duration = durationMs
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            start()
+        }
+    }
+
+    private fun stopGlowAnimation() {
+        glowAnimator?.cancel()
+        glowAnimator = null
+    }
+
+    private fun renderAccessibilityDot(connected: Boolean) {
+        padStatusDot?.setBackgroundResource(
+            if (connected) R.drawable.bg_status_dot_ok else R.drawable.bg_status_dot_off
+        )
+    }
+
+    private fun setPadTemporarilyHidden(hidden: Boolean) {
+        rootView?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+    }
+
+    // ---- Pad sync & reload bridges ------------------------------------------------------
+
+    private suspend fun awaitKoalaSongSync(onPhase: (String) -> Unit): AwaitSyncResult {
+        if (KoalaSyncManager.isBusy) {
+            return AwaitSyncResult.Failed("Another Koala Sync operation is already running.")
         }
 
-        val visibilityChanged = scroll != null && scroll.visibility != View.VISIBLE
-        scroll?.visibility = View.VISIBLE
-
-        val activeMacroId = (runState as? MacroRunState.Running)?.macroId
-        val density = resources.displayMetrics.density
-
-        for (macro in visibleMacros) {
-            val isRunningThis = macro.id == activeMacroId
-            val button = Button(this).apply {
-                text = macro.shortLabel
-                contentDescription = macro.name
-                isAllCaps = false
-                maxLines = 2
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-                setTextColor(0xFFF8FAFC.toInt())
-                minHeight = 0
-                minimumHeight = 0
-                minWidth = 0
-                minimumWidth = 0
-                setPadding(
-                    (6 * density).roundToInt(),
-                    (8 * density).roundToInt(),
-                    (6 * density).roundToInt(),
-                    (8 * density).roundToInt()
-                )
-                setBackgroundResource(
-                    if (isRunningThis) R.drawable.bg_macro_btn_running else R.drawable.bg_macro_btn
-                )
-                setOnClickListener {
-                    triggerMacro(macro)
+        val outcomeDeferred = CompletableDeferred<KoalaSyncOutcomeEvent>()
+        val eventCollector = serviceScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            KoalaSyncManager.outcomeEvents.collect { event ->
+                if (!outcomeDeferred.isCompleted) {
+                    outcomeDeferred.complete(event)
                 }
             }
-
-            val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = (5 * density).roundToInt()
+        }
+        val progressCollector = serviceScope.launch {
+            KoalaSyncManager.uiState.collectLatest { syncState ->
+                if (syncState.isSyncing) {
+                    syncState.progressDetail?.let(onPhase)
+                }
             }
-            container.addView(button, lp)
         }
 
-        if (visibilityChanged) {
-            refreshOverlayLayout()
+        padOwnsCurrentSync = true
+        try {
+            when (val startResult = KoalaSyncManager.startSongSync(this)) {
+                KoalaSyncStartResult.AlreadyRunning -> {
+                    return AwaitSyncResult.Failed("Another Koala Sync operation is already running.")
+                }
+                is KoalaSyncStartResult.Blocked -> {
+                    return AwaitSyncResult.Blocked(
+                        title = startResult.blocked.title,
+                        message = startResult.blocked.message,
+                        focusDriveAuth = startResult.blocked.reason.focusDriveAuth
+                    )
+                }
+                KoalaSyncStartResult.Started -> {
+                    return when (val event = outcomeDeferred.await()) {
+                        is KoalaSyncOutcomeEvent.Completed -> AwaitSyncResult.Completed(event)
+                        is KoalaSyncOutcomeEvent.Error -> AwaitSyncResult.Failed(event.message)
+                        is KoalaSyncOutcomeEvent.Blocked -> AwaitSyncResult.Blocked(
+                            title = event.blocked.title,
+                            message = event.blocked.message,
+                            focusDriveAuth = event.blocked.reason.focusDriveAuth
+                        )
+                    }
+                }
+            }
+        } finally {
+            padOwnsCurrentSync = false
+            eventCollector.cancel()
+            progressCollector.cancel()
         }
     }
 
-    private fun refreshOverlayLayout() {
-        val view = rootView
-        val params = layoutParams
-        if (view != null && params != null) {
-            runCatching { windowManager.updateViewLayout(view, params) }
+    private suspend fun runPadPreRecordSync(onPhase: (String) -> Unit): PadSyncOutcome {
+        return when (val result = awaitKoalaSongSync(onPhase)) {
+            is AwaitSyncResult.Completed -> PadSyncOutcome.Succeeded
+            is AwaitSyncResult.Blocked -> PadSyncOutcome.Blocked(
+                title = result.title,
+                message = result.message,
+                focusDriveAuth = result.focusDriveAuth
+            )
+            is AwaitSyncResult.Failed -> PadSyncOutcome.Failed(result.message)
         }
     }
+
+    private suspend fun runPadReadySyncAndReload(
+        onPhase: (String, Boolean) -> Unit
+    ): PadReadySyncOutcome {
+        val syncResult = awaitKoalaSongSync { phase -> onPhase(phase, false) }
+        val completedEvent = when (syncResult) {
+            is AwaitSyncResult.Completed -> syncResult.event
+            is AwaitSyncResult.Blocked -> {
+                return PadReadySyncOutcome.Blocked(
+                    title = syncResult.title,
+                    message = syncResult.message,
+                    focusDriveAuth = syncResult.focusDriveAuth
+                )
+            }
+            is AwaitSyncResult.Failed -> {
+                return PadReadySyncOutcome.Failed(
+                    message = syncResult.message,
+                    isReloadOnlyFailure = false
+                )
+            }
+        }
+
+        // Wait briefly if ExploreForegroundService is still winding down from onStopExplorePolling().
+        var waitTicks = 0
+        while (ExploreSessionManager.isRunning.value && waitTicks < 8) {
+            delay(50L)
+            waitTicks++
+        }
+
+        val folderKey = koalaSyncPrefs.loadGrant()?.folderKey
+        val trackedRecords = if (folderKey != null) koalaSyncPrefs.records(folderKey) else emptyList()
+        val conflictingAutomation = voiceAskCoordinator?.isActive == true ||
+            MacroExecutionBridge.runState.value is MacroRunState.Running
+
+        val decision = KoalaAutoReloadPlanner.decide(
+            report = completedEvent.report,
+            autoReloadEnabled = koalaSyncPrefs.autoReloadAfterSync,
+            isKoalaForeground = MacroExecutionBridge.isKoalaForeground(),
+            isAccessibilityConnected = MacroExecutionBridge.isConnected(),
+            forceAttempt = false,
+            isConflictingAutomationActive = conflictingAutomation,
+            syncedRecords = trackedRecords
+        )
+
+        val openSyncLog = { openDashboard(MainActivity.SECTION_KOALA_SYNC) }
+        return when (decision) {
+            is AutoReloadDecision.Skip -> {
+                if (calibrationController?.isShowing != true) {
+                    syncStatusController?.showResult(
+                        summary = completedEvent.overlaySummary,
+                        hasItemFailures = completedEvent.hasItemFailures,
+                        onTapOpenLog = openSyncLog
+                    )
+                }
+                PadReadySyncOutcome.Succeeded(completedEvent.overlaySummary)
+            }
+            is AutoReloadDecision.Reload -> {
+                onPhase("Reloading ${decision.plan.targetDisplayName} in Koala…", true)
+                isAutoReloading = true
+                try {
+                    setPadTemporarilyHidden(true)
+                    syncStatusController?.setTemporarilyHidden(true)
+                    delay(80L)
+
+                    val runner = KoalaSongReloadRunner(
+                        driver = AccessibilityKoalaUiDriver(windowManager),
+                        log = { line -> KoalaSyncManager.appendLog(this, line) }
+                    )
+                    val reloadResult = runner.reload(plan = decision.plan, report = completedEvent.report)
+                    val formatted = KoalaAutoReloadPlanner.formatReloadOverlayMessage(
+                        syncOverlaySummary = completedEvent.overlaySummary,
+                        result = reloadResult
+                    )
+                    when (reloadResult) {
+                        is KoalaReloadResult.Succeeded -> {
+                            syncStatusController?.showResult(
+                                summary = formatted,
+                                hasItemFailures = completedEvent.hasItemFailures,
+                                onTapOpenLog = openSyncLog
+                            )
+                            PadReadySyncOutcome.Succeeded(formatted)
+                        }
+                        is KoalaReloadResult.NeedsUserConfirmation -> {
+                            syncStatusController?.showReloadConfirmation(
+                                message = formatted,
+                                onTapOpenLog = openSyncLog
+                            )
+                            PadReadySyncOutcome.NeedsUserConfirmation(formatted)
+                        }
+                        is KoalaReloadResult.Failed -> {
+                            PadReadySyncOutcome.Failed(
+                                message = formatted,
+                                isReloadOnlyFailure = true
+                            )
+                        }
+                        is KoalaReloadResult.Cancelled -> {
+                            syncStatusController?.showResult(
+                                summary = formatted,
+                                hasItemFailures = completedEvent.hasItemFailures,
+                                onTapOpenLog = openSyncLog
+                            )
+                            PadReadySyncOutcome.Succeeded(formatted)
+                        }
+                    }
+                } finally {
+                    withContext(NonCancellable + Dispatchers.Main.immediate) {
+                        isAutoReloading = false
+                        setPadTemporarilyHidden(false)
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Long-press menu actions --------------------------------------------------------
+
+    private fun openLongPressMenu() {
+        padErrorController?.dismissPopup()
+        val padState = instructionsPadController?.state?.value ?: InstructionsPadState.Idle
+        val visibleMacros = pillPrefs.currentVisibility().visibleMacros(repository.currentConfig.macros)
+        padMenuController?.show(
+            stateSummary = describePadStateForMenu(padState),
+            isExploreRunning = ExploreSessionManager.isRunning.value,
+            autoReloadEnabled = koalaSyncPrefs.autoReloadAfterSync,
+            semiTransparentIdle = padPrefs.semiTransparentIdle,
+            visibleMacros = visibleMacros
+        )
+    }
+
+    private fun describePadStateForMenu(state: InstructionsPadState): String = when (state) {
+        is InstructionsPadState.Idle -> "State: INSTRUCTIONS (Idle)"
+        is InstructionsPadState.SyncingBeforeRecord -> "State: Syncing before recording…"
+        is InstructionsPadState.Recording ->
+            "State: Recording (${VoiceAskJsonCodec.formatDuration(state.elapsedMs)})"
+        is InstructionsPadState.Uploading -> "State: Uploading instructions…"
+        is InstructionsPadState.Working -> "State: Mark Working (polling Drive)"
+        is InstructionsPadState.Ready -> "State: Ready — tap pad to sync & reload"
+        is InstructionsPadState.SyncingAndReloading -> "State: Syncing & reloading Koala…"
+        is InstructionsPadState.Error -> "State: Error (tap pad for detail/retry)"
+    }
+
+    private fun handleExploreToggleFromMenu() {
+        if (ExploreSessionManager.isRunning.value) {
+            ExploreForegroundService.stop(this)
+            return
+        }
+        if (!checkExplorePrerequisites()) return
+        ExploreForegroundService.start(this)
+    }
+
+    private fun handleGlobalStop() {
+        cancelAutoReload()
+        instructionsPadController?.stopAll()
+        voiceAskCoordinator?.cancel()
+        MacroExecutionBridge.stopMacro()
+        ExploreForegroundService.stop(this)
+        padErrorController?.dismissPopup()
+        Toast.makeText(this, "Stopped active tasks.", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun toggleAutoReloadSetting() {
+        val next = !koalaSyncPrefs.autoReloadAfterSync
+        koalaSyncPrefs.autoReloadAfterSync = next
+        Toast.makeText(
+            this,
+            if (next) "Auto-reload in Koala: ON" else "Auto-reload in Koala: OFF",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun toggleIdleTransparencySetting() {
+        val next = !padPrefs.semiTransparentIdle
+        padPrefs.semiTransparentIdle = next
+        renderPadState(instructionsPadController?.state?.value ?: InstructionsPadState.Idle)
+        Toast.makeText(
+            this,
+            if (next) "Pad is now semi-transparent when idle." else "Pad is now solid when idle.",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun resetPadPositionToDefault() {
+        padPrefs.clearPosition()
+        val view = rootView ?: return
+        val params = layoutParams ?: return
+        val bounds = windowManager.currentWindowMetrics.bounds
+        val defaultRect = PadGeometry.defaultRect(
+            screenWidth = bounds.width(),
+            screenHeight = bounds.height(),
+            density = resources.displayMetrics.density
+        )
+        params.x = defaultRect.x
+        params.y = defaultRect.y
+        params.width = defaultRect.width
+        params.height = defaultRect.height
+        runCatching { windowManager.updateViewLayout(view, params) }
+        Toast.makeText(this, "Pad snapped back to Bank A top-left.", Toast.LENGTH_SHORT).show()
+    }
+
+    // ---- Existing macro / Voice ASK / manual sync / calibration helpers -----------------
 
     private fun triggerMacro(macro: MacroDefinition) {
         if (ExploreSessionManager.isRunning.value) {
@@ -565,8 +1139,6 @@ class FloatingOverlayService : Service() {
             ExploreForegroundService.startAsk(this)
             return
         }
-        // New ASK-without-switching flow: record voice prompt right in the overlay while Koala
-        // remains foregrounded and visible.
         ensureVoiceAskCoordinator().openAndStartRecording()
     }
 
@@ -579,7 +1151,9 @@ class FloatingOverlayService : Service() {
             windowManager = windowManager,
             onStopAndSend = { voiceAskCoordinator?.stopAndSend() },
             onRetry = { voiceAskCoordinator?.retry() },
-            onRequestMicPermission = { MainActivity.launchMicPermissionRequest(this) },
+            onRequestMicPermission = {
+                MainActivity.launchMicPermissionRequest(this, forInstructionsPad = false)
+            },
             onOpenSetup = { openDashboard() },
             onCancel = { voiceAskCoordinator?.cancel() }
         )
@@ -635,13 +1209,14 @@ class FloatingOverlayService : Service() {
             onBeforeScreenshot = {
                 withContext(Dispatchers.Main.immediate) {
                     voiceAskOverlayController?.setTemporarilyHidden(true)
-                    // Give WindowManager a frame to composite without the recording panel.
+                    setPadTemporarilyHidden(true)
                     delay(80L)
                 }
             },
             onAfterScreenshot = {
                 withContext(NonCancellable + Dispatchers.Main.immediate) {
                     voiceAskOverlayController?.setTemporarilyHidden(false)
+                    setPadTemporarilyHidden(false)
                 }
             },
             onUploadConfirmed = { result ->
@@ -665,10 +1240,6 @@ class FloatingOverlayService : Service() {
         voiceAskStateJob = serviceScope.launch {
             coordinator.state.collectLatest { panelState ->
                 voiceAskOverlayController?.render(panelState)
-                renderStatusControls(
-                    MacroExecutionBridge.runState.value,
-                    ExploreSessionManager.state.value
-                )
             }
         }
         return coordinator
@@ -778,17 +1349,10 @@ class FloatingOverlayService : Service() {
     ) {
         autoReloadJob?.cancel()
         isAutoReloading = true
-        renderSyncControls(KoalaSyncManager.uiState.value)
-        renderStatusControls(
-            MacroExecutionBridge.runState.value,
-            ExploreSessionManager.state.value,
-            KoalaSyncManager.uiState.value
-        )
         autoReloadJob = serviceScope.launch {
             var terminalOverlayShown = false
             try {
-                // Hide the top-center sync status banner during the brief accessibility tap sequence
-                // so it never intercepts Koala's top-right hamburger / LOAD / LOAD SONG touches.
+                setPadTemporarilyHidden(true)
                 syncStatusController?.setTemporarilyHidden(true)
                 delay(80L)
 
@@ -797,7 +1361,6 @@ class FloatingOverlayService : Service() {
                     log = { line -> KoalaSyncManager.appendLog(this@FloatingOverlayService, line) }
                 )
                 val reloadResult = runner.reload(plan = plan, report = event.report)
-
                 if (calibrationController?.isShowing == true || isDestroying) {
                     return@launch
                 }
@@ -847,12 +1410,7 @@ class FloatingOverlayService : Service() {
                     }
                     isAutoReloading = false
                     autoReloadJob = null
-                    renderSyncControls(KoalaSyncManager.uiState.value)
-                    renderStatusControls(
-                        MacroExecutionBridge.runState.value,
-                        ExploreSessionManager.state.value,
-                        KoalaSyncManager.uiState.value
-                    )
+                    setPadTemporarilyHidden(false)
                 }
             }
         }
@@ -863,11 +1421,6 @@ class FloatingOverlayService : Service() {
         isAutoReloading = false
         autoReloadJob?.cancel()
         autoReloadJob = null
-    }
-
-    private fun handleExploreButtonClick() {
-        if (!checkExplorePrerequisites()) return
-        ExploreForegroundService.start(this)
     }
 
     private fun checkExplorePrerequisites(): Boolean {
@@ -904,152 +1457,16 @@ class FloatingOverlayService : Service() {
         startActivity(MainActivity.createOpenIntent(this, focusSection))
     }
 
-    private fun renderSyncControls(syncState: KoalaSyncUiState) {
-        val sync = syncButton ?: return
-        val reloading = isAutoReloading
-        when {
-            syncState.isSyncing -> {
-                sync.text = getString(R.string.pill_btn_syncing)
-                sync.setBackgroundResource(R.drawable.bg_sync_btn_running)
-                sync.isEnabled = false
-                sync.alpha = 1.0f
-            }
-            reloading -> {
-                sync.text = getString(R.string.pill_btn_syncing)
-                sync.setBackgroundResource(R.drawable.bg_sync_btn_running)
-                sync.isEnabled = false
-                sync.alpha = 1.0f
-            }
-            syncState.isBusy -> {
-                sync.text = getString(R.string.pill_btn_sync)
-                sync.setBackgroundResource(R.drawable.bg_sync_btn)
-                sync.isEnabled = false
-                sync.alpha = 0.55f
-            }
-            else -> {
-                sync.text = getString(R.string.pill_btn_sync)
-                sync.setBackgroundResource(R.drawable.bg_sync_btn)
-                sync.isEnabled = true
-                sync.alpha = 1.0f
-            }
-        }
-    }
-
-    private fun renderStatusControls(
-        macroState: MacroRunState,
-        exploreState: ExploreState,
-        syncState: KoalaSyncUiState = KoalaSyncManager.uiState.value
-    ) {
-        val badge = statusBadge ?: return
-        val stop = stopButton ?: return
-        val explore = exploreButton
-        val ask = askButton
-
-        val askLaunching = ExploreSessionManager.isAskLaunching.value
-        val voiceAskActive = voiceAskCoordinator?.isActive == true
-        val exploring = exploreState is ExploreState.Running
-        ask?.setBackgroundResource(
-            if (askLaunching || voiceAskActive) R.drawable.bg_ask_btn_running else R.drawable.bg_ask_btn
-        )
-        explore?.setBackgroundResource(
-            if (exploring && !askLaunching) R.drawable.bg_explore_btn_running else R.drawable.bg_explore_btn
-        )
-
-        if (exploring) {
-            val runningExplore = exploreState as ExploreState.Running
-            badge.visibility = View.VISIBLE
-            if (askLaunching) {
-                badge.text = "ASK"
-                badge.setTextColor(0xFFA5B4FC.toInt())
-            } else {
-                badge.text = "EXP ${runningExplore.step}"
-                badge.setTextColor(0xFF34D399.toInt())
-            }
-            stop.setBackgroundResource(R.drawable.bg_stop_btn_active)
-            stop.alpha = 1.0f
-            return
-        }
-
-        if (isAutoReloading && macroState !is MacroRunState.Running) {
-            badge.visibility = View.VISIBLE
-            badge.text = "LOAD"
-            badge.setTextColor(0xFF38BDF8.toInt())
-            stop.setBackgroundResource(R.drawable.bg_stop_btn_active)
-            stop.alpha = 1.0f
-            return
-        }
-
-        if (syncState.isSyncing && macroState !is MacroRunState.Running) {
-            badge.visibility = View.VISIBLE
-            badge.text = "SYNC"
-            badge.setTextColor(0xFF38BDF8.toInt())
-            stop.setBackgroundResource(R.drawable.bg_stop_btn_idle)
-            stop.alpha = 0.78f
-            return
-        }
-
-        when (macroState) {
-            is MacroRunState.Idle -> {
-                badge.visibility = View.GONE
-                stop.setBackgroundResource(R.drawable.bg_stop_btn_idle)
-                stop.alpha = 0.78f
-            }
-            is MacroRunState.Running -> {
-                badge.visibility = View.VISIBLE
-                badge.text = "${macroState.currentStep}/${macroState.totalSteps}"
-                badge.setTextColor(0xFF38BDF8.toInt())
-                stop.setBackgroundResource(R.drawable.bg_stop_btn_active)
-                stop.alpha = 1.0f
-            }
-            is MacroRunState.Completed -> {
-                badge.visibility = View.VISIBLE
-                badge.text = "OK"
-                badge.setTextColor(0xFF34D399.toInt())
-                stop.setBackgroundResource(R.drawable.bg_stop_btn_idle)
-                stop.alpha = 0.78f
-            }
-            is MacroRunState.Stopped -> {
-                badge.visibility = View.VISIBLE
-                badge.text = "STOP"
-                badge.setTextColor(0xFFF87171.toInt())
-                stop.setBackgroundResource(R.drawable.bg_stop_btn_idle)
-                stop.alpha = 0.78f
-            }
-            is MacroRunState.Error -> {
-                badge.visibility = View.VISIBLE
-                badge.text = "ERR"
-                badge.setTextColor(0xFFFBBF24.toInt())
-                stop.setBackgroundResource(R.drawable.bg_stop_btn_idle)
-                stop.alpha = 0.78f
-                Toast.makeText(this, macroState.message, Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    private fun renderAccessibilityDot(connected: Boolean) {
-        accessibilityDot?.setBackgroundResource(
-            if (connected) R.drawable.bg_status_dot_ok else R.drawable.bg_status_dot_off
-        )
-    }
-
-    private fun setMinimized(minimized: Boolean) {
-        isMinimized = minimized
-        pillContainer?.visibility = if (minimized) View.GONE else View.VISIBLE
-        minimizedBubble?.visibility = if (minimized) View.VISIBLE else View.GONE
-        val view = rootView
-        val params = layoutParams
-        if (view != null && params != null) {
-            runCatching { windowManager.updateViewLayout(view, params) }
-        }
-    }
-
     private fun openCalibrationMode() {
         if (calibrationController?.isShowing == true) return
         cancelAutoReload()
+        instructionsPadController?.stopAll()
         voiceAskCoordinator?.cancel()
         MacroExecutionBridge.stopMacro()
         ExploreForegroundService.stop(this)
         trackingOverlaySync = false
+        padMenuController?.dismiss()
+        padErrorController?.dismissPopup()
         syncStatusController?.dismiss()
         rootView?.visibility = View.GONE
 
@@ -1060,77 +1477,40 @@ class FloatingOverlayService : Service() {
         ) {
             calibrationController = null
             rootView?.visibility = View.VISIBLE
-            renderMacroButtons(repository.currentConfig, MacroExecutionBridge.runState.value)
         }
         calibrationController = controller
         controller.show()
     }
 
-    @SuppressLint("ClickableViewAccessibility")
-    private fun attachDragListener(
-        target: View,
-        overlayRoot: View,
-        params: WindowManager.LayoutParams,
-        onClick: (() -> Unit)?
-    ) {
-        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
-        var initialX = 0
-        var initialY = 0
-        var downRawX = 0f
-        var downRawY = 0f
-        var dragging = false
-
-        target.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    initialX = params.x
-                    initialY = params.y
-                    downRawX = event.rawX
-                    downRawY = event.rawY
-                    dragging = false
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = (event.rawX - downRawX).roundToInt()
-                    val dy = (event.rawY - downRawY).roundToInt()
-                    if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
-                        dragging = true
-                    }
-                    if (dragging) {
-                        val bounds = windowManager.currentWindowMetrics.bounds
-                        val maxX = (bounds.width() - overlayRoot.width).coerceAtLeast(0)
-                        val maxY = (bounds.height() - overlayRoot.height).coerceAtLeast(0)
-                        params.x = (initialX + dx).coerceIn(0, maxX)
-                        params.y = (initialY + dy).coerceIn(0, maxY)
-                        runCatching { windowManager.updateViewLayout(overlayRoot, params) }
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!dragging) {
-                        onClick?.invoke()
-                    }
-                    true
-                }
-                else -> false
-            }
-        }
-    }
-
     private fun removeOverlayView() {
+        stopGlowAnimation()
         rootView?.let { view ->
             runCatching { windowManager.removeView(view) }
         }
         rootView = null
+        padRootContainer = null
+        padGlowRing = null
+        padStatusDot = null
+        padTopBadge = null
+        padWaveformView = null
+        padLabelView = null
         layoutParams = null
     }
 
     private fun stopEverythingAndSelf() {
         isDestroying = true
+        stopGlowAnimation()
         cancelAutoReload()
+        instructionsPadController?.stopAll()
+        instructionsPadController?.destroy()
+        instructionsPadController = null
         teardownVoiceAsk()
         MacroExecutionBridge.stopMacro()
         ExploreForegroundService.stop(this)
+        padMenuController?.dismiss()
+        padMenuController = null
+        padErrorController?.dismissPopup()
+        padErrorController = null
         calibrationController?.dismiss()
         calibrationController = null
         syncStatusController?.dismiss()
@@ -1139,6 +1519,19 @@ class FloatingOverlayService : Service() {
         _isRunning.value = false
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    private fun buildDeviceLabel(): String {
+        val manufacturer = Build.MANUFACTURER?.trim().orEmpty()
+        val model = Build.MODEL?.trim().orEmpty()
+        val release = Build.VERSION.RELEASE?.trim().orEmpty()
+        val name = when {
+            manufacturer.isNotEmpty() && model.startsWith(manufacturer, ignoreCase = true) -> model
+            manufacturer.isNotEmpty() && model.isNotEmpty() -> "$manufacturer $model"
+            model.isNotEmpty() -> model
+            else -> "Android"
+        }
+        return if (release.isNotEmpty()) "$name (Android $release)" else name
     }
 
     private fun ensureNotificationChannel() {
@@ -1161,6 +1554,8 @@ class FloatingOverlayService : Service() {
         const val ACTION_RELOAD_MACROS = "com.koalamacrobar.action.RELOAD_MACROS"
         const val ACTION_START_VOICE_ASK = "com.koalamacrobar.action.START_VOICE_ASK"
         const val ACTION_VOICE_ASK_MIC_DENIED = "com.koalamacrobar.action.VOICE_ASK_MIC_DENIED"
+        const val ACTION_PAD_MIC_GRANTED = "com.koalamacrobar.action.PAD_MIC_GRANTED"
+        const val ACTION_PAD_MIC_DENIED = "com.koalamacrobar.action.PAD_MIC_DENIED"
         private const val EXTRA_PERMANENTLY_DENIED = "extra_permanently_denied"
 
         private const val CHANNEL_ID = "koala_macro_bar_overlay"
@@ -1209,6 +1604,25 @@ class FloatingOverlayService : Service() {
             if (_isRunning.value) {
                 val intent = Intent(context, FloatingOverlayService::class.java)
                     .setAction(ACTION_VOICE_ASK_MIC_DENIED)
+                    .putExtra(EXTRA_PERMANENTLY_DENIED, permanentlyDenied)
+                context.startService(intent)
+            }
+        }
+
+        fun notifyPadMicPermissionGranted(context: Context) {
+            val intent = Intent(context, FloatingOverlayService::class.java)
+                .setAction(ACTION_PAD_MIC_GRANTED)
+            if (_isRunning.value) {
+                context.startService(intent)
+            } else {
+                context.startForegroundService(intent)
+            }
+        }
+
+        fun notifyPadMicPermissionDenied(context: Context, permanentlyDenied: Boolean) {
+            if (_isRunning.value) {
+                val intent = Intent(context, FloatingOverlayService::class.java)
+                    .setAction(ACTION_PAD_MIC_DENIED)
                     .putExtra(EXTRA_PERMANENTLY_DENIED, permanentlyDenied)
                 context.startService(intent)
             }

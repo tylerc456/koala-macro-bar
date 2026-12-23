@@ -37,6 +37,7 @@ import com.koalamacrobar.explore.GoogleDriveBridgeClient
 import com.koalamacrobar.overlay.FloatingOverlayService
 import com.koalamacrobar.service.MacroAccessibilityService
 import com.koalamacrobar.service.MacroExecutionBridge
+import com.koalamacrobar.sync.HaloBgWriteResult
 import com.koalamacrobar.sync.KoalaGrant
 import com.koalamacrobar.sync.KoalaSyncConstants
 import com.koalamacrobar.sync.KoalaSyncFormatter
@@ -91,6 +92,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var koalaGrantInfoText: TextView
     private lateinit var koalaTestWriteButton: Button
     private lateinit var koalaSyncNowButton: Button
+    private lateinit var koalaWriteHaloBgButton: Button
     private lateinit var koalaSyncGateReasonText: TextView
     private lateinit var koalaAutoReloadCheckBox: CheckBox
     private lateinit var koalaProbeResultText: TextView
@@ -114,6 +116,8 @@ class MainActivity : AppCompatActivity() {
     private var pendingInstallApk: File? = null
     private var pendingInstallTag: String? = null
     private var pendingReturnToOverlayAfterMic: Boolean = false
+    private var pendingMicPermissionForPad: Boolean = false
+    private var suppressAutoReloadToast: Boolean = false
 
     private val requestNotificationPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -126,15 +130,21 @@ class MainActivity : AppCompatActivity() {
     ) { granted ->
         refreshPermissionStatuses()
         val returnToOverlay = pendingReturnToOverlayAfterMic
+        val forPad = pendingMicPermissionForPad
         pendingReturnToOverlayAfterMic = false
+        pendingMicPermissionForPad = false
         if (granted) {
             if (returnToOverlay) {
-                FloatingOverlayService.startVoiceAsk(this)
+                if (forPad) {
+                    FloatingOverlayService.notifyPadMicPermissionGranted(this)
+                } else {
+                    FloatingOverlayService.startVoiceAsk(this)
+                }
                 moveTaskToBack(true)
             } else {
                 Toast.makeText(
                     this,
-                    "Microphone permission granted for overlay Voice ASK.",
+                    "Microphone permission granted for floating pad & Voice ASK.",
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -143,14 +153,18 @@ class MainActivity : AppCompatActivity() {
                 Manifest.permission.RECORD_AUDIO
             )
             if (returnToOverlay) {
-                FloatingOverlayService.notifyVoiceAskMicDenied(this, permanentlyDenied)
+                if (forPad) {
+                    FloatingOverlayService.notifyPadMicPermissionDenied(this, permanentlyDenied)
+                } else {
+                    FloatingOverlayService.notifyVoiceAskMicDenied(this, permanentlyDenied)
+                }
             }
             if (permanentlyDenied) {
                 AlertDialog.Builder(this)
                     .setTitle("Microphone Permission Required")
                     .setMessage(
                         "Microphone access was denied. Enable Microphone in Android App Settings " +
-                            "to record voice prompts for Mark without leaving Koala."
+                            "to record voice instructions for Mark without leaving Koala."
                     )
                     .setPositiveButton("App Settings") { _, _ ->
                         openAppSettings()
@@ -236,6 +250,8 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
         pendingReturnToOverlayAfterMic =
             savedInstanceState?.getBoolean(STATE_RETURN_TO_OVERLAY_AFTER_MIC, false) ?: false
+        pendingMicPermissionForPad =
+            savedInstanceState?.getBoolean(STATE_MIC_PERMISSION_FOR_PAD, false) ?: false
 
         repository = MacroRepository.getInstance(this)
         explorePrefs = ExplorePreferences(this)
@@ -263,6 +279,7 @@ class MainActivity : AppCompatActivity() {
         koalaGrantInfoText = findViewById(R.id.tvKoalaGrantInfo)
         koalaTestWriteButton = findViewById(R.id.btnKoalaTestWrite)
         koalaSyncNowButton = findViewById(R.id.btnKoalaSyncNow)
+        koalaWriteHaloBgButton = findViewById(R.id.btnKoalaWriteHaloBg)
         koalaSyncGateReasonText = findViewById(R.id.tvKoalaSyncGateReason)
         koalaAutoReloadCheckBox = findViewById(R.id.cbKoalaAutoReload)
         koalaProbeResultText = findViewById(R.id.tvKoalaProbeResult)
@@ -353,6 +370,10 @@ class MainActivity : AppCompatActivity() {
             startKoalaSongSync()
         }
 
+        koalaWriteHaloBgButton.setOnClickListener {
+            startKoalaHaloBgWrite()
+        }
+
         koalaClearLogButton.setOnClickListener {
             KoalaSyncManager.clearLog(this)
             refreshKoalaSyncUi()
@@ -360,15 +381,17 @@ class MainActivity : AppCompatActivity() {
 
         koalaAutoReloadCheckBox.setOnCheckedChangeListener { _, isChecked ->
             koalaSyncPrefs.autoReloadAfterSync = isChecked
-            Toast.makeText(
-                this,
-                if (isChecked) {
-                    "Auto-reload enabled (runs after sync when Koala is foreground)."
-                } else {
-                    "Auto-reload disabled (long-press pill SYNC to force)."
-                },
-                Toast.LENGTH_SHORT
-            ).show()
+            if (!suppressAutoReloadToast) {
+                Toast.makeText(
+                    this,
+                    if (isChecked) {
+                        "Auto-reload enabled (runs after sync when Koala is foreground)."
+                    } else {
+                        "Auto-reload disabled (toggle anytime in pad long-press menu)."
+                    },
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
         }
 
         driveSignInOutButton.setOnClickListener {
@@ -449,6 +472,7 @@ class MainActivity : AppCompatActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean(STATE_RETURN_TO_OVERLAY_AFTER_MIC, pendingReturnToOverlayAfterMic)
+        outState.putBoolean(STATE_MIC_PERMISSION_FOR_PAD, pendingMicPermissionForPad)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -461,6 +485,9 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         isResumedForAuthRecovery = true
+        suppressAutoReloadToast = true
+        koalaAutoReloadCheckBox.isChecked = koalaSyncPrefs.autoReloadAfterSync
+        suppressAutoReloadToast = false
         refreshPermissionStatuses()
         refreshExploreSetupUi()
         jsonEditor.setText(repository.readRawJson())
@@ -895,6 +922,8 @@ class MainActivity : AppCompatActivity() {
         incoming.removeExtra(EXTRA_REQUEST_MIC_PERMISSION)
         val returnToOverlay = incoming.getBooleanExtra(EXTRA_RETURN_TO_OVERLAY, false)
         incoming.removeExtra(EXTRA_RETURN_TO_OVERLAY)
+        val forPad = incoming.getBooleanExtra(EXTRA_MIC_FOR_INSTRUCTIONS_PAD, false)
+        incoming.removeExtra(EXTRA_MIC_FOR_INSTRUCTIONS_PAD)
 
         val micGranted = ContextCompat.checkSelfPermission(
             this,
@@ -902,13 +931,18 @@ class MainActivity : AppCompatActivity() {
         ) == PackageManager.PERMISSION_GRANTED
         if (micGranted) {
             if (returnToOverlay) {
-                FloatingOverlayService.startVoiceAsk(this)
+                if (forPad) {
+                    FloatingOverlayService.notifyPadMicPermissionGranted(this)
+                } else {
+                    FloatingOverlayService.startVoiceAsk(this)
+                }
                 moveTaskToBack(true)
             }
             return
         }
 
         pendingReturnToOverlayAfterMic = returnToOverlay
+        pendingMicPermissionForPad = forPad
         requestMicPermission.launch(Manifest.permission.RECORD_AUDIO)
     }
 
@@ -1174,6 +1208,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun startKoalaHaloBgWrite() {
+        KoalaSyncManager.writeHaloBackground(this) { result ->
+            runOnUiThread {
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                when (result) {
+                    is HaloBgWriteResult.Success -> {
+                        Toast.makeText(
+                            this,
+                            "Wrote ${result.fileName} to Koala root (${result.bytesWritten} B).",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    is HaloBgWriteResult.Failure -> {
+                        Toast.makeText(this, result.reason, Toast.LENGTH_LONG).show()
+                    }
+                }
+                refreshKoalaSyncUi()
+            }
+        }
+    }
+
     private fun renderKoalaSyncLog() {
         val lines = koalaSyncPrefs.logLines()
         koalaSyncLogText.text = if (lines.isEmpty()) "(empty)" else lines.takeLast(30).joinToString("\n")
@@ -1228,6 +1283,7 @@ class MainActivity : AppCompatActivity() {
         // 3. Gate controls & explicit reason (single source of truth via KoalaSyncPreflight).
         val canTestWrite = !busy && grant != null && persisted != null && grant.songsDocumentId != null
         val canSync = !busy && preflight is KoalaSyncPreflightResult.Ready
+        val canWriteHaloBg = !busy && grant != null && persisted != null
 
         koalaTestWriteButton.text = if (syncState.activeOperation == KoalaSyncOperationKind.WRITE_PROBE) {
             getString(R.string.btn_koala_testing)
@@ -1239,11 +1295,17 @@ class MainActivity : AppCompatActivity() {
         } else {
             getString(R.string.btn_koala_sync_now)
         }
+        koalaWriteHaloBgButton.text = if (syncState.activeOperation == KoalaSyncOperationKind.HALO_BG_WRITE) {
+            getString(R.string.btn_koala_writing_halo)
+        } else {
+            getString(R.string.btn_koala_write_halo_bg)
+        }
 
         setButtonAvailability(koalaGrantButton, !busy)
         setButtonAvailability(koalaResetGrantButton, !busy && grant != null)
         setButtonAvailability(koalaTestWriteButton, canTestWrite)
         setButtonAvailability(koalaSyncNowButton, canSync)
+        setButtonAvailability(koalaWriteHaloBgButton, canWriteHaloBg)
 
         val (gateMessage, gateColor) = when {
             busy -> (syncState.busyLabel ?: "Working…") to 0xFF38BDF8.toInt()
@@ -1333,7 +1395,9 @@ class MainActivity : AppCompatActivity() {
 
         private const val EXTRA_REQUEST_MIC_PERMISSION = "extra_request_mic_permission"
         private const val EXTRA_RETURN_TO_OVERLAY = "extra_return_to_overlay"
+        private const val EXTRA_MIC_FOR_INSTRUCTIONS_PAD = "extra_mic_for_instructions_pad"
         private const val STATE_RETURN_TO_OVERLAY_AFTER_MIC = "state_return_to_overlay_after_mic"
+        private const val STATE_MIC_PERMISSION_FOR_PAD = "state_mic_permission_for_pad"
 
         fun createOpenIntent(context: Context, focusSection: String? = null): Intent =
             Intent(context, MainActivity::class.java).apply {
@@ -1343,11 +1407,15 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-        fun launchMicPermissionRequest(context: Context) {
+        fun launchMicPermissionRequest(
+            context: Context,
+            forInstructionsPad: Boolean = false
+        ) {
             val intent = Intent(context, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 .putExtra(EXTRA_REQUEST_MIC_PERMISSION, true)
                 .putExtra(EXTRA_RETURN_TO_OVERLAY, true)
+                .putExtra(EXTRA_MIC_FOR_INSTRUCTIONS_PAD, forInstructionsPad)
             context.startActivity(intent)
         }
     }

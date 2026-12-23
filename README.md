@@ -422,3 +422,71 @@ Located on-device at `/data/data/com.koalamacrobar/files/macros.json`:
 - `x` / `y` *(optional on a step)*: inline pixel coordinates that override a named `target`.
 
 Verified UI procedure documentation that Mark reads before driving Explore Mode, updated whenever a new procedure is verified: see [docs/procedures/](docs/procedures/).
+
+---
+
+## Floating INSTRUCTIONS Pad Overlay
+
+Macro Bar renders as a single draggable Koala-styled sample pad floating over **Bank A top-left (pad 0)** instead of a multi-button pill. All previous pill commands remain one long-press away via the pad's long-press menu or the main Macro Bar app.
+
+### Pad State Machine
+
+| State | Visual | Tap Action |
+|---|---|---|
+| **INSTRUCTIONS (Idle)** | Yellow rounded Koala pad, subtle pulse, waveform silhouette, `INSTRUCTIONS` label (supports semi-transparent idle option) | Runs pre-record sync (downloads latest songs + uploads pending instructions), then starts voice recording |
+| **SYNCING (Pre-record)** | Blue syncing pad with animated shimmer waveform | Single-flight (ignored while syncing) |
+| **RECORDING** | Red Koala recording pad, live scrolling waveform from mic amplitude, compact elapsed timer (`m:ss`), `REC • STOP` label | Stops recording and uploads instructions audio to Drive (also auto-stops at 2:00 cap) |
+| **UPLOADING** | Indigo pad with animated waveform, `UPLOADING…` label | Single-flight |
+| **MARK WORKING** | Deep purple animated pad, `MARK WORKING` label; Explore polling may run so Mark can drive if needed | Checks Drive immediately for Mark's updated song |
+| **READY** | Bright emerald pad with glowing pulsing border, `READY - TAP TO SYNC` label | Does **not** record: stops Explore polling, runs song sync + Koala auto-reload, then returns to `INSTRUCTIONS` idle |
+| **ERROR** | Distinct burnt-orange pad, `ERROR • TAP` label | Opens error detail & retry sheet (preserving any local recording on upload failures, plus optional "Record Anyway" if pre-record sync is blocked) |
+
+### Dual-Destination Instructions Upload
+
+When you stop recording on the floating pad, `InstructionsPadUploader` uploads to **both** Drive destinations before removing the local audio file:
+1. **Explore session bundle** (`Agent Bridge/explore/<yyyy-MM-dd-HHmm>/`): `prompt.m4a`, `ask.json`, and best-effort `step-001.jpg` / `step-001.json` (reusing `VoiceAskUploader`, hiding the pad briefly during screenshot capture).
+2. **Instructions inbox copy** (`Agent Bridge/instructions-inbox/`): `instructions-pad-<yyyyMMdd-HHmmss>.m4a` plus matching `.json` metadata (`source: "instructions_pad"`, `upload_kind: "m4a"`, `audio_md5`, `duration_ms`, `explore_session`, `device`, `app_version`).
+
+Partial progress is tracked in `InstructionsPadUploadState` so retries never duplicate Explore session folders or already-uploaded inbox files.
+
+### Battery-Sane Ready Detection
+- Drive song metadata in Agent Bridge root is polled every **45 seconds** **only** while the pad is in `MARK WORKING` state (zero Drive polling in `Idle`, `Ready`, or `Error`).
+- Returning to Koala Sampler (`onKoalaForegrounded`) triggers an immediate debounced (5s min interval) Drive check while in `MARK WORKING`.
+- Tapping the pad while in `MARK WORKING` runs an on-demand Drive check immediately.
+- `DriveReadyDetector` compares current Drive `.koala` files against both local `SyncedSongRecord`s and the Drive snapshot taken on entering `MARK WORKING`, so unchanged/skipped songs never false-trigger `READY`.
+
+### Long-Press Menu
+Long-press the floating pad in any state to open the non-focusable overlay menu without leaving Koala:
+- **SYNC NOW** — manual song sync (+ auto-reload if enabled)
+- **ASK (VOICE)** — standalone Voice ASK overlay recorder (or legacy Muse ASK)
+- **EXPLORE / STOP EXPLORE** — start or stop Explore Mode
+- **STOP** — stop active pad flow, recording, auto-reload, Explore, or macro
+- **Auto-reload in Koala: ON/OFF** — toggles post-sync Koala auto-reload
+- **Semi-transparent when idle: ON/OFF** — dims idle pad to ~52% alpha so it stays unobtrusive
+- **Reset pad position** — snaps pad back to Bank A top-left default slot
+- **Calibration Mode**, **Open Macro Bar App**, **Close Floating Pad**, and any visible custom macros
+
+### Pad 0 Extractor Fallback & Halo `bg.png` Writer
+- **Pad 0 fallback (`KoalaInstructionsExtractor`)**: when a `.koala` song has no pad explicitly labeled `INSTRUCTIONS`, the extractor falls back to Bank A pad 0 (`pad: 0`) if it is unnamed or its sample metadata has `source: "Recorded"`.
+- **Halo `bg.png` writer (`KoalaHaloBgWriter`)**: writes a verified `bg.png` with a Koala-yellow Bank A pad 0 halo into the granted Koala SAF root directory (accessible via **Write Halo bg.png** in the Koala Sync card).
+
+### Manual Verification Checklist (`feat/instructions-pad-overlay`)
+1. **Default placement & drag persistence**:
+   - [ ] Start Floating Bar from Macro Bar app and open Koala Sampler.
+   - [ ] Verify yellow rounded `INSTRUCTIONS` pad overlays Bank A top-left (pad 0) with waveform area and subtle pulse.
+   - [ ] Drag pad to another spot, stop/restart overlay, verify position persisted.
+   - [ ] Long-press pad -> **Reset pad position** -> verify pad snaps back to Bank A top-left.
+   - [ ] Long-press pad -> toggle **Semi-transparent when idle** -> verify pad dims while idle and returns to full opacity when active.
+2. **Full end-to-end loop**:
+   - [ ] Tap `INSTRUCTIONS` pad -> verify pre-record sync runs, then pad turns red (`REC • STOP`) with elapsed timer and live waveform reacting to voice/hum.
+   - [ ] Tap red pad to stop -> verify `UPLOADING…` then `MARK WORKING` animated state, and verify both `explore/<session>/prompt.m4a` + `ask.json` and `instructions-inbox/instructions-pad-*.{m4a,json}` appear in Drive.
+   - [ ] Publish a new or updated `.koala` file in Agent Bridge root (Mark's output).
+   - [ ] Wait for periodic poll (<=45s) OR switch back to Koala OR tap `MARK WORKING` pad -> verify pad transitions to bright glowing `READY - TAP TO SYNC`.
+   - [ ] Tap glowing `READY` pad -> verify it does **NOT** start recording; instead runs sync download + Koala auto-reload and returns to yellow `INSTRUCTIONS` idle.
+3. **Long-press menu & error handling**:
+   - [ ] Long-press menu works in Idle, Working, Ready, and Error states; test `SYNC NOW`, `ASK (VOICE)`, `EXPLORE`, `STOP`, `Auto-reload` toggle, and `Open Macro Bar App`.
+   - [ ] Trigger an error (e.g. airplane mode during upload) -> verify distinct `ERROR • TAP` pad color, tap shows detail & Retry, local audio is preserved, and Retry succeeds once network returns.
+4. **Halo `bg.png` & pad 0 extraction**:
+   - [ ] Tap **Write Halo bg.png** in Macro Bar app -> verify `bg.png` written cleanly to Koala root.
+   - [ ] Record audio directly onto unnamed Bank A pad 0 in a test `.koala` song -> run sync -> verify audio is extracted and uploaded to `instructions-inbox`.
+
