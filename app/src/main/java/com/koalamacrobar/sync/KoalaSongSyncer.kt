@@ -6,6 +6,10 @@ import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 
 /** Persistence for what Macro Bar itself has written into a given songs folder. */
 interface SyncRecordStore {
@@ -19,12 +23,24 @@ interface SyncRecordStore {
 private class SyncFailure(message: String) : Exception(message)
 
 /**
- * Pulls `.koala` songs from Drive into Koala's songs folder.
+ * Pulls `.koala` songs from Drive into Koala's songs folder and uploads local `INSTRUCTIONS` pad
+ * audio to Drive `instructions-inbox`.
  *
- * Write protocol per song: download to app cache and verify size (and MD5 when Drive provides
- * one) → create `<name>.partial` → write + verify byte count → rename to `<name>`. If rename is
- * unsupported: delete the partial, write `<name>` directly, verify again. Any failure cleans up
- * what Macro Bar created and reports the song as failed.
+ * Execution order (upload-first canonical hot-swap):
+ * 1. Drive auth check.
+ * 2. Local Koala songs folder listing + cleanup of Macro Bar's own interrupted `.partial` files.
+ * 3. **Upload-first**: scan local `.koala` songs for `INSTRUCTIONS` pad audio and upload to Drive
+ *    `Agent Bridge/instructions-inbox/` BEFORE any local canonical song is replaced. Upload errors
+ *    are diagnosed and reported without blocking downloads/replaces.
+ * 4. List Drive `.koala` files (deduped by canonical name, newest `modifiedTime` wins).
+ * 5. Download new songs and replace tracked Mark-published canonical songs in place even if the
+ *    local copy was modified. Foreign songs (not tracked as Mark-published) are never overwritten.
+ *    If a modified canonical copy has edits beyond the `INSTRUCTIONS` pad (or un-uploaded
+ *    `INSTRUCTIONS` audio), a verified timestamped backup (`<Song>-backup-YYYYMMDD-HHMM.koala`)
+ *    is created in Koala's songs folder BEFORE replacing the canonical file.
+ *
+ * Write protocol per file: verify source bytes → create `<name>.partial` → write + verify byte
+ * count → rename to `<name>` (falling back to direct write if rename is unsupported).
  */
 class KoalaSongSyncer(
     private val folder: KoalaSongsFolder,
@@ -33,6 +49,7 @@ class KoalaSongSyncer(
     private val folderKey: String,
     private val cacheDir: File,
     private val clock: () -> Long = System::currentTimeMillis,
+    private val timeZone: TimeZone = TimeZone.getDefault(),
     private val authTimeoutMs: Long = KoalaSyncConstants.AUTH_TIMEOUT_MS,
     private val listTimeoutMs: Long = KoalaSyncConstants.LIST_TIMEOUT_MS,
     private val downloadTimeoutMs: Long = KoalaSyncConstants.DOWNLOAD_TIMEOUT_MS,
@@ -69,35 +86,12 @@ class KoalaSongSyncer(
         val local = cleanUpPendingPartials(initialListing)
         log("Koala folder: ${local.size} entr${if (local.size == 1) "y" else "ies"}")
 
-        // Phase 3: List Drive .koala files.
-        log("Drive: listing .koala files…")
-        val driveFiles = try {
-            runTimed(listTimeoutMs, "Drive file list") { source.listSongs() }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (t: Throwable) {
-            return fatal(startedAt, "Could not list Drive folder: ${describeThrowable(t)}", t)
-        }
-        log("Drive: ${driveFiles.size} .koala file(s) found")
-
-        // Phase 4: Plan & execute per file.
-        val plan = KoalaSyncPlanner.plan(driveFiles, local, store.records(folderKey))
-        for (item in plan) {
-            val result = when (item) {
-                is PlannedItem.NoAction -> SyncItemResult(item.name, item.outcome, item.detail)
-                is PlannedItem.Download -> execute(item.drive, existing = null, local = local, restoring = item.restoring)
-                is PlannedItem.Replace -> execute(item.drive, existing = item.existing, local = local, restoring = false)
-            }
-            log("${result.outcome.name.lowercase()}: ${result.name} — ${result.detail}")
-            items += result
-        }
-
-        // Phase 5: Scan Koala songs for INSTRUCTIONS pad audio and upload to Drive instructions-inbox.
-        // Never blocks or invalidates Phase 4 downloads if upload fails.
+        // Phase 3 (Upload-first): Scan local Koala songs for INSTRUCTIONS pad audio and upload
+        // to Drive instructions-inbox BEFORE any canonical song is replaced in place.
+        // Never blocks or invalidates Drive downloads if upload fails.
         val uploadRunResult = if (instructionsTarget != null && instructionStore != null) {
-            log("Instructions: scanning Koala/songs for INSTRUCTIONS pads…")
+            log("Instructions: scanning Koala/songs for INSTRUCTIONS pads (upload-first)…")
             try {
-                val refreshedLocal = runCatching { folder.listChildren() }.getOrElse { local }
                 val uploader = KoalaInstructionsUploader(
                     folder = folder,
                     target = instructionsTarget,
@@ -111,7 +105,7 @@ class KoalaSongSyncer(
                     log = log
                 )
                 uploader.run(
-                    localEntries = refreshedLocal,
+                    localEntries = local,
                     syncedRecords = store.records(folderKey)
                 )
             } catch (e: CancellationException) {
@@ -124,6 +118,43 @@ class KoalaSongSyncer(
         } else {
             InstructionsUploadRunResult(emptyList())
         }
+        val uploadOutcomeBySong = uploadRunResult.items.associate {
+            it.songName.lowercase(Locale.US) to it.outcome
+        }
+
+        // Phase 4: List Drive .koala files.
+        log("Drive: listing .koala files…")
+        val driveFiles = try {
+            runTimed(listTimeoutMs, "Drive file list") { source.listSongs() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            return fatal(startedAt, "Could not list Drive folder: ${describeThrowable(t)}", t)
+        }
+        log("Drive: ${driveFiles.size} .koala file(s) found")
+
+        // Phase 5: Plan & execute per Drive file.
+        val plan = KoalaSyncPlanner.plan(driveFiles, local, store.records(folderKey))
+        val knownLocalNamesLower = local.map { it.name.lowercase(Locale.US) }.toMutableSet()
+        for (item in plan) {
+            val result = when (item) {
+                is PlannedItem.NoAction -> SyncItemResult(item.name, item.outcome, item.detail)
+                is PlannedItem.Download -> executeDownload(
+                    drive = item.drive,
+                    local = local,
+                    restoring = item.restoring,
+                    knownLocalNamesLower = knownLocalNamesLower
+                )
+                is PlannedItem.Replace -> executeReplace(
+                    item = item,
+                    local = local,
+                    knownLocalNamesLower = knownLocalNamesLower,
+                    uploadOutcome = uploadOutcomeBySong[item.name.lowercase(Locale.US)]
+                )
+            }
+            log("${result.outcome.name.lowercase()}: ${result.name} — ${result.detail}")
+            items += result
+        }
 
         val report = SyncReport(
             startedAtMs = startedAt,
@@ -135,10 +166,12 @@ class KoalaSongSyncer(
         )
         val uploadedCount = report.uploadNamed(InstructionUploadOutcome.UPLOADED).size
         val uploadFailedCount = report.uploadNamed(InstructionUploadOutcome.FAILED).size
+        val backupCount = report.items.count { it.backupFileName != null }
         log(
             "Sync done: ${report.named(SyncOutcome.DOWNLOADED).size} downloaded, " +
-                "${report.named(SyncOutcome.REPLACED).size} replaced, " +
-                "${report.named(SyncOutcome.ALREADY_SYNCED).size} already synced, " +
+                "${report.named(SyncOutcome.REPLACED).size} replaced" +
+                (if (backupCount > 0) " ($backupCount backup${if (backupCount == 1) "" else "s"})" else "") +
+                ", ${report.named(SyncOutcome.ALREADY_SYNCED).size} already synced, " +
                 "${report.named(SyncOutcome.SKIPPED).size} skipped, " +
                 "${report.named(SyncOutcome.FAILED).size} failed, " +
                 "$uploadedCount instructions uploaded" +
@@ -194,82 +227,33 @@ class KoalaSongSyncer(
         return remaining
     }
 
-    private suspend fun execute(
+    private suspend fun executeDownload(
         drive: DriveSongFile,
-        existing: FolderEntry?,
         local: List<FolderEntry>,
-        restoring: Boolean
+        restoring: Boolean,
+        knownLocalNamesLower: MutableSet<String>
     ): SyncItemResult {
         val expectedSize = drive.size ?: return SyncItemResult(drive.name, SyncOutcome.SKIPPED, "Drive size unknown")
         val notes = mutableListOf<String>()
         cacheDir.mkdirs()
         val cacheFile = File(cacheDir, "dl-" + drive.id.replace(Regex("[^A-Za-z0-9_-]"), "_") + ".tmp")
         try {
-            // 1. Download to app cache and verify before touching Koala's folder at all.
-            val actionVerb = if (existing != null) "Downloading replacement" else "Downloading"
-            log("$actionVerb ${drive.name} (${formatBytes(expectedSize)})…")
-            val downloaded = try {
-                runTimed(downloadTimeoutMs, "Download ${drive.name}") {
-                    source.download(drive, cacheFile)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (t: Throwable) {
-                throw SyncFailure("download failed: ${describeThrowable(t)}")
-            }
-            if (downloaded != expectedSize || cacheFile.length() != expectedSize) {
-                throw SyncFailure("download size $downloaded bytes does not match Drive size $expectedSize")
-            }
-            drive.md5Checksum?.takeIf { it.isNotBlank() }?.let { expectedMd5 ->
-                val actual = md5Hex(cacheFile)
-                if (!actual.equals(expectedMd5, ignoreCase = true)) {
-                    throw SyncFailure("download MD5 $actual does not match Drive MD5 $expectedMd5")
-                }
-            }
+            downloadAndVerifyToCache(drive, cacheFile, expectedSize, actionVerb = "Downloading")
 
-            // 2. Write into Koala's songs folder.
             log("Writing ${drive.name} to Koala/songs…")
-            val finalDocId = writeVerified(drive.name, cacheFile, expectedSize, existing, local, notes)
+            val finalDocId = writeVerified(drive.name, cacheFile, expectedSize, existing = null, local = local, notes = notes)
+            knownLocalNamesLower += drive.name.lowercase(Locale.US)
 
-            // 3. Record ownership using the provider's own listing values.
-            val entry = runCatching { folder.listChildren() }.getOrNull()
-                ?.let { list -> list.firstOrNull { it.documentId == finalDocId } ?: list.firstOrNull { it.name == drive.name } }
-                ?: throw SyncFailure("written file is not visible in the songs folder listing")
-            store.upsert(
-                SyncedSongRecord(
-                    folderKey = folderKey,
-                    localName = drive.name,
-                    documentId = entry.documentId,
-                    driveFileId = drive.id,
-                    driveName = drive.name,
-                    driveMd5 = drive.md5Checksum,
-                    driveModifiedTime = drive.modifiedTime,
-                    driveSize = expectedSize,
-                    localSize = entry.size ?: expectedSize,
-                    localLastModified = entry.lastModified,
-                    syncedAtMs = clock()
-                )
-            )
-            // Record any baseline INSTRUCTIONS pad audio MD5 from Mark's freshly downloaded song
-            // so future non-instruction edits in Koala don't falsely upload Mark's placeholder pad.
-            if (instructionStore != null) {
-                KoalaInstructionsUploader.recordDownloadedBaseline(
-                    store = instructionStore,
-                    folderKey = folderKey,
-                    entry = entry,
-                    downloadedCacheFile = cacheFile,
-                    cacheDir = cacheDir
-                )
-            }
+            val entry = recordCanonicalOwnership(drive, finalDocId, cacheFile, expectedSize)
 
-            val base = when {
-                existing != null -> "changed in Drive; replaced Macro Bar's copy"
-                restoring -> "restored (Macro Bar synced it before but it was missing from Koala)"
-                else -> "new"
+            val base = if (restoring) {
+                "restored (Macro Bar synced it before but it was missing from Koala)"
+            } else {
+                "new"
             }
             return SyncItemResult(
-                name = drive.name,
-                outcome = if (existing != null) SyncOutcome.REPLACED else SyncOutcome.DOWNLOADED,
+                name = entry.name,
+                outcome = SyncOutcome.DOWNLOADED,
                 detail = (listOf("$base, ${formatBytes(expectedSize)}") + notes).joinToString("; "),
                 driveModifiedTime = drive.modifiedTime
             )
@@ -282,6 +266,271 @@ class KoalaSongSyncer(
         } finally {
             cacheFile.delete()
         }
+    }
+
+    private sealed interface LocalBackupDecision {
+        data object NoBackupNeeded : LocalBackupDecision
+        data object InstructionsOnlyUploaded : LocalBackupDecision
+        data class BackupRequired(
+            val reason: String,
+            val localFile: File,
+            val localSize: Long
+        ) : LocalBackupDecision
+    }
+
+    private suspend fun executeReplace(
+        item: PlannedItem.Replace,
+        local: List<FolderEntry>,
+        knownLocalNamesLower: MutableSet<String>,
+        uploadOutcome: InstructionUploadOutcome?
+    ): SyncItemResult {
+        val drive = item.drive
+        val existing = item.existing
+        val expectedSize = drive.size ?: return SyncItemResult(drive.name, SyncOutcome.SKIPPED, "Drive size unknown")
+        val notes = mutableListOf<String>()
+        cacheDir.mkdirs()
+        val safeId = drive.id.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        val cacheFile = File(cacheDir, "dl-$safeId.tmp")
+        val localSnapshotFile = File(cacheDir, "backup-src-$safeId.tmp")
+        try {
+            // 1. Download Mark's new revision to app cache and verify before touching Koala's folder.
+            downloadAndVerifyToCache(drive, cacheFile, expectedSize, actionVerb = "Downloading replacement")
+
+            // 2. If the canonical song was modified locally, inspect whether a timestamped backup
+            //    is required before replacing it in place.
+            val backupDecision = inspectLocalBeforeReplace(
+                item = item,
+                localSnapshotFile = localSnapshotFile,
+                uploadOutcome = uploadOutcome
+            )
+
+            var createdBackupName: String? = null
+            if (backupDecision is LocalBackupDecision.BackupRequired) {
+                val backupName = buildBackupFileName(
+                    songName = drive.name,
+                    epochMs = clock(),
+                    existingNamesLower = knownLocalNamesLower,
+                    timeZone = timeZone
+                )
+                log("Backing up modified canonical '${existing.name}' -> '$backupName' (${backupDecision.reason})…")
+                try {
+                    writeVerified(
+                        targetName = backupName,
+                        cacheFile = backupDecision.localFile,
+                        expectedSize = backupDecision.localSize,
+                        existing = null,
+                        local = local,
+                        notes = notes
+                    )
+                    knownLocalNamesLower += backupName.lowercase(Locale.US)
+                    createdBackupName = backupName
+                    log("Backup created: $backupName (${formatBytes(backupDecision.localSize)})")
+                } catch (f: SyncFailure) {
+                    throw SyncFailure("could not create backup '$backupName' before replacing: ${f.message}")
+                }
+            }
+
+            // 3. Replace canonical copy in place.
+            log("Writing ${drive.name} to Koala/songs…")
+            val finalDocId = writeVerified(drive.name, cacheFile, expectedSize, existing = existing, local = local, notes = notes)
+            knownLocalNamesLower += drive.name.lowercase(Locale.US)
+
+            // 4. Update canonical ownership record + non-instruction hash + baseline INSTRUCTIONS hash.
+            recordCanonicalOwnership(drive, finalDocId, cacheFile, expectedSize)
+
+            val base = when {
+                createdBackupName != null ->
+                    "replaced modified canonical (backup: $createdBackupName)"
+                backupDecision is LocalBackupDecision.InstructionsOnlyUploaded ->
+                    "replaced modified canonical (INSTRUCTIONS uploaded)"
+                item.localModificationReason != null ->
+                    "replaced modified canonical copy"
+                else ->
+                    "changed in Drive; replaced Macro Bar's copy"
+            }
+            return SyncItemResult(
+                name = drive.name,
+                outcome = SyncOutcome.REPLACED,
+                detail = (listOf("$base, ${formatBytes(expectedSize)}") + notes).joinToString("; "),
+                driveModifiedTime = drive.modifiedTime,
+                backupFileName = createdBackupName
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (f: SyncFailure) {
+            return SyncItemResult(drive.name, SyncOutcome.FAILED, (listOf(f.message.orEmpty()) + notes).joinToString("; "))
+        } catch (t: Throwable) {
+            return SyncItemResult(drive.name, SyncOutcome.FAILED, (listOf(describeThrowable(t)) + notes).joinToString("; "))
+        } finally {
+            cacheFile.delete()
+            localSnapshotFile.delete()
+        }
+    }
+
+    private fun inspectLocalBeforeReplace(
+        item: PlannedItem.Replace,
+        localSnapshotFile: File,
+        uploadOutcome: InstructionUploadOutcome?
+    ): LocalBackupDecision {
+        if (item.localModificationReason == null) {
+            return LocalBackupDecision.NoBackupNeeded
+        }
+
+        val (localSize, localMd5) = try {
+            copyLocalWithMd5(item.existing.documentId, localSnapshotFile)
+        } catch (_: UnsupportedOperationException) {
+            log("Note: songs folder does not support reading local file for diff/backup inspection")
+            return LocalBackupDecision.NoBackupNeeded
+        } catch (t: Throwable) {
+            throw SyncFailure("could not read modified local copy before replacing: ${describeThrowable(t)}")
+        }
+
+        // Metadata/timestamp changed, but exact bytes match last synced Drive copy.
+        val recordMd5 = item.record.driveMd5
+        if (!recordMd5.isNullOrBlank() && localMd5.equals(recordMd5, ignoreCase = true)) {
+            return LocalBackupDecision.NoBackupNeeded
+        }
+
+        val baselineNonInstrHash = item.record.nonInstructionContentHash
+        val localNonInstrHash = KoalaSongDiff.computeNonInstructionHash(localSnapshotFile)
+
+        val onlyInstructionsModified = baselineNonInstrHash != null &&
+            localNonInstrHash != null &&
+            localNonInstrHash == baselineNonInstrHash
+
+        if (!onlyInstructionsModified) {
+            return LocalBackupDecision.BackupRequired(
+                reason = "local edits beyond INSTRUCTIONS pad",
+                localFile = localSnapshotFile,
+                localSize = localSize
+            )
+        }
+
+        // Only the INSTRUCTIONS pad changed. If uploaded (now or previously), no backup is needed.
+        if (uploadOutcome == InstructionUploadOutcome.UPLOADED ||
+            uploadOutcome == InstructionUploadOutcome.UNCHANGED
+        ) {
+            return LocalBackupDecision.InstructionsOnlyUploaded
+        }
+
+        // Verify whether the local INSTRUCTIONS pad actually holds un-uploaded non-silent audio.
+        val tempAudio = File(cacheDir, "check-instr-${System.nanoTime()}.tmp")
+        try {
+            return when (val extracted = KoalaInstructionsExtractor.extract(localSnapshotFile, tempAudio)) {
+                InstructionExtractionResult.NoInstructionsPad,
+                is InstructionExtractionResult.EmptyAudio -> LocalBackupDecision.NoBackupNeeded
+                is InstructionExtractionResult.ExtractedAudio -> {
+                    val existingInstrRec = instructionStore?.instructionRecords(folderKey)
+                        ?.firstOrNull { it.songName.equals(item.name, ignoreCase = true) }
+                    if (existingInstrRec?.audioMd5 != null &&
+                        existingInstrRec.audioMd5.equals(extracted.audioMd5, ignoreCase = true)
+                    ) {
+                        LocalBackupDecision.NoBackupNeeded
+                    } else {
+                        LocalBackupDecision.BackupRequired(
+                            reason = "un-uploaded local INSTRUCTIONS recording",
+                            localFile = localSnapshotFile,
+                            localSize = localSize
+                        )
+                    }
+                }
+                is InstructionExtractionResult.FallbackWholeSong,
+                is InstructionExtractionResult.ParseError -> LocalBackupDecision.BackupRequired(
+                    reason = "un-uploaded local INSTRUCTIONS recording",
+                    localFile = localSnapshotFile,
+                    localSize = localSize
+                )
+            }
+        } finally {
+            runCatching { tempAudio.delete() }
+        }
+    }
+
+    private fun copyLocalWithMd5(documentId: String, dest: File): Pair<Long, String> {
+        dest.parentFile?.mkdirs()
+        val digest = MessageDigest.getInstance("MD5")
+        var total = 0L
+        folder.openInputStream(documentId).use { input ->
+            dest.outputStream().use { output ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    digest.update(buf, 0, n)
+                    output.write(buf, 0, n)
+                    total += n
+                }
+            }
+        }
+        val md5 = digest.digest().joinToString("") { "%02x".format(it) }
+        return total to md5
+    }
+
+    private suspend fun downloadAndVerifyToCache(
+        drive: DriveSongFile,
+        cacheFile: File,
+        expectedSize: Long,
+        actionVerb: String
+    ) {
+        log("$actionVerb ${drive.name} (${formatBytes(expectedSize)})…")
+        val downloaded = try {
+            runTimed(downloadTimeoutMs, "Download ${drive.name}") {
+                source.download(drive, cacheFile)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            throw SyncFailure("download failed: ${describeThrowable(t)}")
+        }
+        if (downloaded != expectedSize || cacheFile.length() != expectedSize) {
+            throw SyncFailure("download size $downloaded bytes does not match Drive size $expectedSize")
+        }
+        drive.md5Checksum?.takeIf { it.isNotBlank() }?.let { expectedMd5 ->
+            val actual = md5Hex(cacheFile)
+            if (!actual.equals(expectedMd5, ignoreCase = true)) {
+                throw SyncFailure("download MD5 $actual does not match Drive MD5 $expectedMd5")
+            }
+        }
+    }
+
+    private fun recordCanonicalOwnership(
+        drive: DriveSongFile,
+        finalDocId: String,
+        cacheFile: File,
+        expectedSize: Long
+    ): FolderEntry {
+        val entry = runCatching { folder.listChildren() }.getOrNull()
+            ?.let { list -> list.firstOrNull { it.documentId == finalDocId } ?: list.firstOrNull { it.name == drive.name } }
+            ?: throw SyncFailure("written file is not visible in the songs folder listing")
+        val nonInstructionHash = KoalaSongDiff.computeNonInstructionHash(cacheFile)
+        store.upsert(
+            SyncedSongRecord(
+                folderKey = folderKey,
+                localName = drive.name,
+                documentId = entry.documentId,
+                driveFileId = drive.id,
+                driveName = drive.name,
+                driveMd5 = drive.md5Checksum ?: md5Hex(cacheFile),
+                driveModifiedTime = drive.modifiedTime,
+                driveSize = expectedSize,
+                localSize = entry.size ?: expectedSize,
+                localLastModified = entry.lastModified,
+                syncedAtMs = clock(),
+                nonInstructionContentHash = nonInstructionHash
+            )
+        )
+        // Record any baseline INSTRUCTIONS pad audio MD5 from Mark's freshly downloaded song
+        // so future non-instruction edits in Koala don't falsely upload Mark's placeholder pad.
+        if (instructionStore != null) {
+            KoalaInstructionsUploader.recordDownloadedBaseline(
+                store = instructionStore,
+                folderKey = folderKey,
+                entry = entry,
+                downloadedCacheFile = cacheFile,
+                cacheDir = cacheDir
+            )
+        }
+        return entry
     }
 
     /** Returns the final document ID. Throws [SyncFailure] after cleaning up on any problem. */
@@ -322,7 +571,7 @@ class KoalaSongSyncer(
             throw f
         }
 
-        // Replace: remove Macro Bar's previous (verified unmodified) copy only now.
+        // Replace: remove previous canonical copy only after the replacement partial is verified.
         if (existing != null) {
             try {
                 folder.delete(existing.documentId)
@@ -387,7 +636,7 @@ class KoalaSongSyncer(
             throw SyncFailure("writing $label failed: ${describeThrowable(t)}")
         }
         if (written != expectedSize) {
-            throw SyncFailure("wrote $written bytes to $label but Drive size is $expectedSize")
+            throw SyncFailure("wrote $written bytes to $label but expected $expectedSize")
         }
         val readBack = runCatching { folder.readBackSize(documentId) }
         val reported = runCatching { folder.reportedSize(documentId) }.getOrNull()
@@ -397,7 +646,7 @@ class KoalaSongSyncer(
                     readBack.exceptionOrNull()?.let { describeThrowable(it) } + ", provider size not reported)"
             )
         if (verifiedSize != expectedSize) {
-            throw SyncFailure("$label size is $verifiedSize bytes but Drive size is $expectedSize")
+            throw SyncFailure("$label size is $verifiedSize bytes but expected $expectedSize")
         }
     }
 
@@ -412,6 +661,47 @@ class KoalaSongSyncer(
     }
 
     companion object {
+        /**
+         * Builds a collision-safe timestamped backup filename in Koala's songs folder:
+         * `<SongBase>-backup-YYYYMMDD-HHMM.koala` (adding seconds / numeric suffix if that exact
+         * backup filename already exists).
+         */
+        internal fun buildBackupFileName(
+            songName: String,
+            epochMs: Long,
+            existingNamesLower: Set<String> = emptySet(),
+            timeZone: TimeZone = TimeZone.getDefault()
+        ): String {
+            val base = if (songName.endsWith(KoalaSyncConstants.SONG_EXTENSION, ignoreCase = true)) {
+                songName.dropLast(KoalaSyncConstants.SONG_EXTENSION.length)
+            } else {
+                songName
+            }.ifBlank { "song" }
+
+            val minuteFmt = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).apply { this.timeZone = timeZone }
+            val minuteStamp = minuteFmt.format(Date(epochMs))
+            val primary = "$base${KoalaSyncConstants.BACKUP_INFIX}$minuteStamp${KoalaSyncConstants.SONG_EXTENSION}"
+            if (primary.lowercase(Locale.US) !in existingNamesLower) {
+                return primary
+            }
+
+            val secondFmt = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).apply { this.timeZone = timeZone }
+            val secondStamp = secondFmt.format(Date(epochMs))
+            val withSeconds = "$base${KoalaSyncConstants.BACKUP_INFIX}$secondStamp${KoalaSyncConstants.SONG_EXTENSION}"
+            if (withSeconds.lowercase(Locale.US) !in existingNamesLower) {
+                return withSeconds
+            }
+
+            var suffix = 2
+            while (true) {
+                val numbered = "$base${KoalaSyncConstants.BACKUP_INFIX}$secondStamp-$suffix${KoalaSyncConstants.SONG_EXTENSION}"
+                if (numbered.lowercase(Locale.US) !in existingNamesLower) {
+                    return numbered
+                }
+                suffix++
+            }
+        }
+
         fun md5Hex(file: File): String {
             val digest = MessageDigest.getInstance("MD5")
             file.inputStream().use { input ->

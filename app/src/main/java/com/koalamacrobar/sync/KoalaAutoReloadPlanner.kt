@@ -200,6 +200,7 @@ object KoalaAutoReloadPlanner {
         result: KoalaReloadResult
     ): String {
         val othersNote = formatOthersSuffix(result.plan.otherUpdatedSongs)
+        val sep = if (syncOverlaySummary.contains('\n')) "\n" else " • "
         return when (result) {
             is KoalaReloadResult.Succeeded -> {
                 val verificationTag = when (val v = result.verification) {
@@ -207,7 +208,7 @@ object KoalaAutoReloadPlanner {
                     ReloadVerification.Unverified -> " (unverified)"
                 }
                 val discardTag = if (result.autoDiscardedDirtyState) " [discarded synced draft]" else ""
-                "$syncOverlaySummary • Reloaded ${result.plan.targetDisplayName}$verificationTag$discardTag$othersNote"
+                "$syncOverlaySummary${sep}Reloaded ${result.plan.targetDisplayName}$verificationTag$discardTag$othersNote"
             }
             is KoalaReloadResult.NeedsUserConfirmation -> {
                 "${result.detail}$othersNote"
@@ -216,7 +217,7 @@ object KoalaAutoReloadPlanner {
                 "${result.overlayMessage}$othersNote"
             }
             is KoalaReloadResult.Cancelled -> {
-                "$syncOverlaySummary • Reload cancelled$othersNote"
+                "$syncOverlaySummary${sep}Reload cancelled$othersNote"
             }
         }
     }

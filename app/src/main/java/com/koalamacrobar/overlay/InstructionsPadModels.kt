@@ -323,7 +323,7 @@ object DriveReadyDetector {
             .filter { KoalaSyncPlanner.validateName(it.name) == null && it.size != null }
             .groupBy { it.name.lowercase(Locale.US) }
             .mapValues { (_, group) ->
-                group.sortedByDescending { it.modifiedTime.orEmpty() }.first()
+                KoalaSyncPlanner.sortDriveDuplicatesNewestFirst(group).first()
             }
     }
 }

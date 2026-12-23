@@ -1,6 +1,8 @@
 package com.koalamacrobar.sync
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -94,41 +96,59 @@ class KoalaSyncPlannerTest {
     }
 
     @Test
-    fun changedDriveSongReplacesOnlyMacroBarUnmodifiedCopy() {
+    fun changedDriveSongReplacesUnmodifiedCanonicalCopy() {
         val plan = KoalaSyncPlanner.plan(
             driveFiles = listOf(drive("drv-1", "MarkBeat.koala", size = 250L, md5 = "newmd5")),
             localEntries = listOf(entry("doc-1", "MarkBeat.koala", size = 200L, mod = 5000L)),
             records = listOf(record("MarkBeat.koala", docId = "doc-1", driveId = "drv-1", size = 200L, md5 = "oldmd5", localMod = 5000L))
         )
-        assertTrue(plan.first() is PlannedItem.Replace)
+        val replace = plan.first() as PlannedItem.Replace
+        assertNull(replace.localModificationReason)
     }
 
     @Test
-    fun locallyEditedSyncedSongIsSkippedToProtectUserEdits() {
+    fun locallyModifiedCanonicalSongPlansReplaceWhenDriveUpdated() {
         val plan = KoalaSyncPlanner.plan(
-            driveFiles = listOf(drive("drv-1", "MarkBeat.koala", size = 250L, md5 = "newmd5")),
-            localEntries = listOf(entry("doc-1", "MarkBeat.koala", size = 200L, mod = 9999L)),
-            records = listOf(record("MarkBeat.koala", docId = "doc-1", driveId = "drv-1", size = 200L, md5 = "oldmd5", localMod = 5000L))
+            driveFiles = listOf(drive("drv-2", "MarkVMHouse.koala", size = 250L, md5 = "newmd5", mod = "2026-12-23T06:00:00Z")),
+            localEntries = listOf(entry("doc-2", "MarkVMHouse.koala", size = 220L, mod = 9999L)),
+            records = listOf(record("MarkVMHouse.koala", docId = "doc-1", driveId = "drv-1", size = 200L, md5 = "oldmd5", localMod = 5000L))
+        )
+        val replace = plan.first() as PlannedItem.Replace
+        assertEquals("MarkVMHouse.koala", replace.name)
+        assertEquals("drv-2", replace.drive.id)
+        assertEquals("doc-2", replace.existing.documentId)
+        assertNotNull("Must flag local modification so syncer can inspect/backup", replace.localModificationReason)
+    }
+
+    @Test
+    fun locallyModifiedCanonicalSongKeepsLocalEditsWhenDriveIsUnchanged() {
+        val plan = KoalaSyncPlanner.plan(
+            driveFiles = listOf(drive("drv-1", "MarkVMHouse.koala", size = 200L, md5 = "same-md5")),
+            localEntries = listOf(entry("doc-1", "MarkVMHouse.koala", size = 230L, mod = 9999L)),
+            records = listOf(record("MarkVMHouse.koala", docId = "doc-1", driveId = "drv-1", size = 200L, md5 = "same-md5", localMod = 5000L))
         )
         val item = plan.first() as PlannedItem.NoAction
-        assertEquals(SyncOutcome.SKIPPED, item.outcome)
-        assertTrue(item.detail.contains("modified"))
+        assertEquals(SyncOutcome.ALREADY_SYNCED, item.outcome)
+        assertTrue(item.detail.contains("Drive unchanged"))
     }
 
     @Test
-    fun duplicateNamesInDriveUseNewestAndSkipOlder() {
+    fun duplicateNamesInDriveUseNewestModifiedTimeAndSkipOlder() {
         val plan = KoalaSyncPlanner.plan(
             driveFiles = listOf(
                 drive("drv-old", "Dup.koala", mod = "2026-12-20T00:00:00Z"),
-                drive("drv-new", "Dup.koala", mod = "2026-12-22T00:00:00Z")
+                drive("drv-mid", "Dup.koala", mod = "2026-12-22T06:00:00Z"),
+                // Fractional seconds + timezone offset: 00:00:00.500-06:00 == 06:00:00.500Z (newest!)
+                drive("drv-new", "dup.koala", mod = "2026-12-22T00:00:00.500-06:00")
             ),
             localEntries = emptyList(),
             records = emptyList()
         )
-        assertEquals(2, plan.size)
-        val skipped = plan.filterIsInstance<PlannedItem.NoAction>().single()
+        assertEquals(3, plan.size)
+        val skipped = plan.filterIsInstance<PlannedItem.NoAction>()
         val download = plan.filterIsInstance<PlannedItem.Download>().single()
-        assertEquals(SyncOutcome.SKIPPED, skipped.outcome)
+        assertEquals(2, skipped.size)
+        assertTrue(skipped.all { it.outcome == SyncOutcome.SKIPPED && it.detail.contains("duplicate") })
         assertEquals("drv-new", download.drive.id)
     }
 

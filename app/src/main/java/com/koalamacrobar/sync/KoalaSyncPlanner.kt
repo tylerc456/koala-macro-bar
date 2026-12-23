@@ -1,5 +1,9 @@
 package com.koalamacrobar.sync
 
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.util.Locale
+
 /** What the syncer intends to do with one Drive file. Pure data, computed before any write. */
 sealed interface PlannedItem {
     val name: String
@@ -11,12 +15,20 @@ sealed interface PlannedItem {
         val restoring: Boolean
     ) : PlannedItem
 
-    /** Macro Bar's own, unmodified copy exists but the Drive file changed: replace only it. */
+    /**
+     * Song is tracked as a Mark-published canonical song (previously downloaded from Agent Bridge)
+     * and the Drive file changed: replace in place even if the local copy was modified.
+     *
+     * When [localModificationReason] is non-null, [KoalaSongSyncer] inspects the local copy after
+     * uploading INSTRUCTIONS pad audio and creates a timestamped backup if local edits exist
+     * beyond the INSTRUCTIONS pad (or if local INSTRUCTIONS audio could not be uploaded).
+     */
     data class Replace(
         override val name: String,
         val drive: DriveSongFile,
         val existing: FolderEntry,
-        val record: SyncedSongRecord
+        val record: SyncedSongRecord,
+        val localModificationReason: String? = null
     ) : PlannedItem
 
     data class NoAction(
@@ -28,9 +40,14 @@ sealed interface PlannedItem {
 
 /**
  * Decides, per Drive file, whether it is new, changed, or already synced, enforcing the
- * Koala Sync safety rules:
- * - Never touch a local song Macro Bar did not itself create (or that changed since it did).
- * - Replace only songs Macro Bar previously synced whose Drive copy changed.
+ * Koala Sync canonical hot-swap & safety rules:
+ * - Deduplicate Drive files sharing the same canonical name (case-insensitive): pick the newest
+ *   `modifiedTime` and ignore/skip older duplicates with a clear reason.
+ * - Never overwrite a foreign local song Macro Bar did not track as Mark-published canonical.
+ * - For songs Macro Bar tracks as Mark-published canonical, replace in place when Drive has a
+ *   newer/different revision even if the local copy was modified (upload-first + backup safety
+ *   runs in [KoalaSongSyncer]).
+ * - When Drive has NOT changed since the last sync, keep local edits untouched (`ALREADY_SYNCED`).
  */
 object KoalaSyncPlanner {
 
@@ -39,25 +56,45 @@ object KoalaSyncPlanner {
         localEntries: List<FolderEntry>,
         records: List<SyncedSongRecord>
     ): List<PlannedItem> {
-        val localByName = localEntries.groupBy { it.name.lowercase() }
-        val recordByName = records.associateBy { it.localName.lowercase() }
+        val localByName = localEntries.groupBy { it.name.lowercase(Locale.US) }
+        val recordByName = records.associateBy { it.localName.lowercase(Locale.US) }
         val result = mutableListOf<PlannedItem>()
 
-        // Drive allows several files with the same name; only the newest one is used.
-        val byName = driveFiles.groupBy { it.name.lowercase() }
+        // Drive allows several files with the same canonical name; pick newest modifiedTime, ignore older.
+        val byName = driveFiles.groupBy { it.name.lowercase(Locale.US) }
         for ((_, group) in byName.toSortedMap()) {
-            val sorted = group.sortedByDescending { it.modifiedTime.orEmpty() }
+            val sorted = sortDriveDuplicatesNewestFirst(group)
             val chosen = sorted.first()
             sorted.drop(1).forEach { older ->
                 result += PlannedItem.NoAction(
                     older.name,
                     SyncOutcome.SKIPPED,
-                    "duplicate name in Drive (id ${older.id.take(10)}…); newest copy used instead"
+                    "older Drive duplicate (id ${older.id.take(10)}…); newest copy used instead"
                 )
             }
-            result += planOne(chosen, localByName[chosen.name.lowercase()].orEmpty(), recordByName[chosen.name.lowercase()])
+            val key = chosen.name.lowercase(Locale.US)
+            result += planOne(chosen, localByName[key].orEmpty(), recordByName[key])
         }
         return result
+    }
+
+    /**
+     * Sorts Drive files sharing a canonical name newest-first by parsed RFC3339/ISO-8601
+     * `modifiedTime`, falling back to raw timestamp string and deterministic ID ordering.
+     */
+    fun sortDriveDuplicatesNewestFirst(group: List<DriveSongFile>): List<DriveSongFile> {
+        if (group.size <= 1) return group
+        return group.sortedWith(
+            compareByDescending<DriveSongFile> { parseDriveModifiedEpochMs(it.modifiedTime) ?: Long.MIN_VALUE }
+                .thenByDescending { it.modifiedTime.orEmpty() }
+                .thenByDescending { it.id }
+        )
+    }
+
+    internal fun parseDriveModifiedEpochMs(modifiedTime: String?): Long? {
+        val trimmed = modifiedTime?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return runCatching { Instant.parse(trimmed).toEpochMilli() }.getOrNull()
+            ?: runCatching { OffsetDateTime.parse(trimmed).toInstant().toEpochMilli() }.getOrNull()
     }
 
     internal fun validateName(name: String): String? {
@@ -100,38 +137,37 @@ object KoalaSyncPlanner {
         }
         val local = locals.first()
 
+        // Foreign song: never overwrite songs not tracked as Mark-published canonical.
         if (record == null) {
             return PlannedItem.NoAction(
                 drive.name,
                 SyncOutcome.SKIPPED,
                 "skipped, already exists" +
                     (if (local.name != drive.name) " as '${local.name}'" else "") +
-                    " (not created by Macro Bar)"
+                    " (foreign song, not created by Macro Bar)"
             )
         }
 
-        ownershipProblem(local, record)?.let { problem ->
-            return PlannedItem.NoAction(
-                drive.name,
-                SyncOutcome.SKIPPED,
-                "skipped, already exists and $problem since Macro Bar synced it; not overwriting"
-            )
+        val localModReason = ownershipProblem(local, record)
+
+        if (sameContent(drive, record)) {
+            val detail = if (localModReason == null) {
+                "already synced"
+            } else {
+                "already synced (Drive unchanged; keeping local edits)"
+            }
+            return PlannedItem.NoAction(drive.name, SyncOutcome.ALREADY_SYNCED, detail)
         }
 
-        if (local.name != drive.name) {
-            // Same name ignoring case; we only ever write the exact Drive name.
-            return PlannedItem.NoAction(
-                drive.name,
-                SyncOutcome.SKIPPED,
-                "skipped, Koala has '${local.name}' (different letter case)"
-            )
-        }
-
-        return if (sameContent(drive, record)) {
-            PlannedItem.NoAction(drive.name, SyncOutcome.ALREADY_SYNCED, "already synced")
-        } else {
-            PlannedItem.Replace(drive.name, drive, local, record)
-        }
+        // Tracked Mark-published canonical song with a newer/updated Drive copy:
+        // hot-swap replace in place even if the local copy was modified.
+        return PlannedItem.Replace(
+            name = drive.name,
+            drive = drive,
+            existing = local,
+            record = record,
+            localModificationReason = localModReason
+        )
     }
 
     /** Returns null if [local] is still exactly the file Macro Bar wrote, else a reason. */
