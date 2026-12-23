@@ -105,6 +105,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var driveSignInOutButton: Button
     private lateinit var driveReadOnlyCheckBox: CheckBox
     private lateinit var legacyAskCheckBox: CheckBox
+    private lateinit var exploreApprovalCheckBox: CheckBox
+    private lateinit var exploreApprovalStatusText: TextView
     private lateinit var showExploreBannerForPadCheckBox: CheckBox
     private lateinit var emailWakePingEnabledCheckBox: CheckBox
     private lateinit var gmailAuthStatusText: TextView
@@ -326,6 +328,8 @@ class MainActivity : AppCompatActivity() {
         driveSignInOutButton = findViewById(R.id.btnDriveSignInOut)
         driveReadOnlyCheckBox = findViewById(R.id.cbDriveReadOnlyScope)
         legacyAskCheckBox = findViewById(R.id.cbLegacyAskMuse)
+        exploreApprovalCheckBox = findViewById(R.id.cbExploreApproval)
+        exploreApprovalStatusText = findViewById(R.id.tvExploreApprovalStatus)
         showExploreBannerForPadCheckBox = findViewById(R.id.cbShowExploreBannerForPad)
         emailWakePingEnabledCheckBox = findViewById(R.id.cbEmailWakePingEnabled)
         gmailAuthStatusText = findViewById(R.id.tvGmailAuthStatus)
@@ -351,6 +355,9 @@ class MainActivity : AppCompatActivity() {
         exploreLogPathText.text = "Local log: ${ExploreLogStore(filesDir).logFile.absolutePath}"
         driveReadOnlyCheckBox.isChecked = explorePrefs.includeReadOnlyScope
         legacyAskCheckBox.isChecked = explorePrefs.legacyAskOpensMuse
+        exploreApprovalCheckBox.isChecked = explorePrefs.approvalPollingEnabled
+        exploreApprovalStatusText.text =
+            explorePrefs.lastApprovalStatus?.let { "Last approval: $it" } ?: ""
         showExploreBannerForPadCheckBox.isChecked = explorePrefs.showExploreBannerForPadSessions
         emailWakePingEnabledCheckBox.isChecked = explorePrefs.emailWakePingEnabled
         wakePingEmailEditText.setText(explorePrefs.wakePingRecipientEmail)
@@ -510,6 +517,19 @@ class MainActivity : AppCompatActivity() {
 
         saveWakePingEmailButton.setOnClickListener {
             handleSaveWakePingEmail()
+        }
+
+        exploreApprovalCheckBox.setOnCheckedChangeListener { _, isChecked ->
+            explorePrefs.approvalPollingEnabled = isChecked
+            Toast.makeText(
+                this,
+                if (isChecked) {
+                    "Chat-approved Explore on (pad service polls Drive)."
+                } else {
+                    "Chat-approved Explore off."
+                },
+                Toast.LENGTH_SHORT
+            ).show()
         }
 
         findViewById<Button>(R.id.btnPickOrCreateFolder).setOnClickListener {
