@@ -74,4 +74,50 @@ class KoalaSyncJsonAndFormatterTest {
         assertTrue(text.contains("UserBeat.koala — skipped, already exists"))
         assertTrue(text.contains("Broken.koala — download failed: IOException: timeout"))
     }
+
+    @Test
+    fun overlaySummaryFormatsCompactCountsAndErrors() {
+        val clean = SyncReport(
+            startedAtMs = 1_000L,
+            finishedAtMs = 2_000L,
+            driveFileCount = 4,
+            items = listOf(
+                SyncItemResult("A.koala", SyncOutcome.DOWNLOADED, "new"),
+                SyncItemResult("B.koala", SyncOutcome.DOWNLOADED, "new"),
+                SyncItemResult("C.koala", SyncOutcome.ALREADY_SYNCED, "already synced"),
+                SyncItemResult("D.koala", SyncOutcome.SKIPPED, "exists")
+            )
+        )
+        assertEquals(
+            "Synced: 2 downloaded, 1 already synced, 1 skipped",
+            KoalaSyncFormatter.formatOverlaySummary(clean)
+        )
+
+        val withReplacedAndFailed = SyncReport(
+            startedAtMs = 1_000L,
+            finishedAtMs = 2_000L,
+            driveFileCount = 3,
+            items = listOf(
+                SyncItemResult("A.koala", SyncOutcome.DOWNLOADED, "new"),
+                SyncItemResult("B.koala", SyncOutcome.REPLACED, "updated"),
+                SyncItemResult("C.koala", SyncOutcome.FAILED, "timeout")
+            )
+        )
+        assertEquals(
+            "Synced: 1 downloaded, 1 replaced, 0 already synced, 0 skipped, 1 failed",
+            KoalaSyncFormatter.formatOverlaySummary(withReplacedAndFailed)
+        )
+
+        val fatal = SyncReport(
+            startedAtMs = 1_000L,
+            finishedAtMs = 2_000L,
+            driveFileCount = 0,
+            items = emptyList(),
+            fatalError = "Drive auth failed: timeout"
+        )
+        assertEquals(
+            "Sync failed: Drive auth failed: timeout",
+            KoalaSyncFormatter.formatOverlaySummary(fatal)
+        )
+    }
 }

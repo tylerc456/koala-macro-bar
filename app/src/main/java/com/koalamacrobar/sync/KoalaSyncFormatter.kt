@@ -69,4 +69,30 @@ object KoalaSyncFormatter {
             failed.forEach { append("\n  ! ").append(it.name).append(" — ").append(it.detail) }
         }
     }
+
+    /**
+     * Compact single-line summary for the floating overlay status panel.
+     *
+     * Always produces "Synced: X downloaded, Y already synced, Z skipped" (plus replaced/failed
+     * counts when non-zero), or "Sync failed: <error>" on fatal errors.
+     */
+    fun formatOverlaySummary(report: SyncReport): String {
+        if (report.fatalError != null) {
+            return "Sync failed: ${report.fatalError}"
+        }
+
+        val downloaded = report.named(SyncOutcome.DOWNLOADED).size
+        val replaced = report.named(SyncOutcome.REPLACED).size
+        val alreadySynced = report.named(SyncOutcome.ALREADY_SYNCED).size
+        val skipped = report.named(SyncOutcome.SKIPPED).size
+        val failed = report.named(SyncOutcome.FAILED).size
+
+        val parts = mutableListOf<String>()
+        parts += "$downloaded downloaded"
+        if (replaced > 0) parts += "$replaced replaced"
+        parts += "$alreadySynced already synced"
+        parts += "$skipped skipped"
+        if (failed > 0) parts += "$failed failed"
+        return "Synced: ${parts.joinToString(", ")}"
+    }
 }
