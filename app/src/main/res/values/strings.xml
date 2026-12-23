@@ -56,7 +56,7 @@
     <string name="btn_koala_sync_now">Sync songs now</string>
     <string name="btn_koala_syncing">Syncing…</string>
     <string name="btn_koala_clear_log">Clear log</string>
-    <string name="koala_sync_hint">Pick the &quot;Koala&quot; root in the system picker (side menu), not Internal storage. Pulls .koala files from Agent Bridge into Koala/songs.</string>
+    <string name="koala_sync_hint">Pick the &quot;Koala&quot; root in the system picker (side menu), not Internal storage. Pulls .koala files from Agent Bridge into Koala/songs and uploads recorded INSTRUCTIONS pad audio to Agent Bridge/instructions-inbox.</string>
 
     <string name="pill_btn_sync">SYNC</string>
     <string name="pill_btn_syncing">SYNC…</string>

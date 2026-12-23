@@ -12,15 +12,23 @@ object KoalaSyncConstants {
     const val PROBE_FILE_NAME = ".macrobar-probe"
     const val PARTIAL_SUFFIX = ".partial"
 
+    /** Drive subfolder under Agent Bridge where INSTRUCTIONS pad audio + metadata are uploaded. */
+    const val INSTRUCTIONS_INBOX_FOLDER_NAME = "instructions-inbox"
+    const val INSTRUCTIONS_PAD_LABEL = "INSTRUCTIONS"
+    const val INSTRUCTIONS_FILE_PREFIX = "instructions-"
+
     /**
      * Generic binary MIME type. Using a specific type (or a zip type) risks the provider
      * appending an extension such as `.zip` or `.bin` to the display name.
      */
     const val WRITE_MIME_TYPE = "application/octet-stream"
+    const val WAV_MIME_TYPE = "audio/wav"
+    const val JSON_MIME_TYPE = "application/json"
 
     const val AUTH_TIMEOUT_MS = 30_000L
     const val LIST_TIMEOUT_MS = 30_000L
     const val DOWNLOAD_TIMEOUT_MS = 60_000L
+    const val UPLOAD_TIMEOUT_MS = 60_000L
 }
 
 /** A child document inside Koala's songs folder, as reported by the DocumentsProvider. */
@@ -53,6 +61,10 @@ interface KoalaSongsFolder {
     fun createFile(name: String, mimeType: String): CreatedDocument
     /** Truncates and writes [input] into the document. Returns the number of bytes written. */
     fun write(documentId: String, input: InputStream): Long
+    /** Opens the document for reading. Never modifies the file. */
+    fun openInputStream(documentId: String): InputStream {
+        throw UnsupportedOperationException("openInputStream is not implemented")
+    }
     /** Size as reported by the provider metadata, or null if it does not report one. */
     fun reportedSize(documentId: String): Long?
     /** Size obtained by opening the document and counting bytes. */
@@ -114,15 +126,75 @@ data class SyncItemResult(
     val detail: String
 )
 
+enum class InstructionUploadOutcome {
+    UPLOADED,
+    UNCHANGED,
+    SKIPPED,
+    FAILED
+}
+
+data class InstructionUploadItemResult(
+    val songName: String,
+    val outcome: InstructionUploadOutcome,
+    val detail: String,
+    val uploadedFileName: String? = null
+)
+
+/**
+ * Local tracking record for a song inspected or uploaded by the INSTRUCTIONS upload sync.
+ *
+ * Tracks song name, document ID, size, last-modified timestamp, full `.koala` MD5, and extracted
+ * INSTRUCTIONS audio MD5 so unchanged songs (and unmodified Mark-downloaded baseline pads) are
+ * never re-uploaded.
+ */
+data class InstructionSyncRecord(
+    val folderKey: String,
+    val songName: String,
+    val documentId: String,
+    val localSize: Long,
+    val localLastModified: Long?,
+    val songMd5: String,
+    val audioMd5: String?,
+    val hasInstructions: Boolean,
+    val uploadedAtMs: Long,
+    val driveAudioFileId: String? = null,
+    val driveMetadataFileId: String? = null,
+    val driveAudioFileName: String? = null
+)
+
+/** Drive upload surface for the `instructions-inbox` subfolder under Agent Bridge. */
+interface InstructionsUploadTarget {
+    suspend fun resolveInboxFolderId(): String
+    suspend fun uploadFile(parentId: String, fileName: String, mimeType: String, file: File): String
+    suspend fun uploadText(parentId: String, fileName: String, mimeType: String, content: String): String
+}
+
+/** Persistence for INSTRUCTIONS pad scan/upload tracking, scoped by [folderKey]. */
+interface InstructionUploadStore {
+    fun instructionRecords(folderKey: String): List<InstructionSyncRecord>
+    fun upsertInstructionRecord(record: InstructionSyncRecord)
+}
+
 data class SyncReport(
     val startedAtMs: Long,
     val finishedAtMs: Long,
     val driveFileCount: Int,
     val items: List<SyncItemResult>,
-    val fatalError: String? = null
+    val fatalError: String? = null,
+    val uploadItems: List<InstructionUploadItemResult> = emptyList(),
+    val uploadError: String? = null
 ) {
     fun named(vararg outcomes: SyncOutcome): List<SyncItemResult> =
         items.filter { it.outcome in outcomes }
+
+    fun uploadNamed(vararg outcomes: InstructionUploadOutcome): List<InstructionUploadItemResult> =
+        uploadItems.filter { it.outcome in outcomes }
+
+    val hasFailures: Boolean
+        get() = fatalError != null ||
+            uploadError != null ||
+            named(SyncOutcome.FAILED).isNotEmpty() ||
+            uploadNamed(InstructionUploadOutcome.FAILED).isNotEmpty()
 }
 
 enum class ProbeVerdict {

@@ -32,20 +32,25 @@ object KoalaSyncFormatter {
         val alreadySynced = report.named(SyncOutcome.ALREADY_SYNCED)
         val skipped = report.named(SyncOutcome.SKIPPED)
         val failed = report.named(SyncOutcome.FAILED)
+        val uploaded = report.uploadNamed(InstructionUploadOutcome.UPLOADED)
+        val uploadFailed = report.uploadNamed(InstructionUploadOutcome.FAILED)
 
         append("Summary: ")
         append("${downloaded.size} downloaded, ")
         append("${replaced.size} replaced, ")
         append("${alreadySynced.size} already synced, ")
         append("${skipped.size} skipped, ")
-        append("${failed.size} failed")
+        append("${failed.size} failed, ")
+        append("${uploaded.size} instructions uploaded")
+        if (uploadFailed.isNotEmpty()) {
+            append(", ${uploadFailed.size} upload failed")
+        }
 
         if (report.driveFileCount == 0 && report.items.isEmpty()) {
             append("\nNo .koala files found in Agent Bridge.")
             if (!readOnlyScopeEnabled) {
                 append("\nNote: 'drive.readonly' is unchecked above; enable it and re-sign-in to see files uploaded by Mark.")
             }
-            return@buildString
         }
 
         if (downloaded.isNotEmpty()) {
@@ -68,13 +73,25 @@ object KoalaSyncFormatter {
             append("\nFailed:")
             failed.forEach { append("\n  ! ").append(it.name).append(" — ").append(it.detail) }
         }
+        if (uploaded.isNotEmpty()) {
+            append("\nInstructions uploaded:")
+            uploaded.forEach { append("\n  ^ ").append(it.songName).append(" (").append(it.detail).append(')') }
+        }
+        if (uploadFailed.isNotEmpty()) {
+            append("\nInstructions upload failed:")
+            uploadFailed.forEach { append("\n  ! ").append(it.songName).append(" — ").append(it.detail) }
+        }
+        if (report.uploadError != null) {
+            append("\nInstructions upload error:\n  ! ").append(report.uploadError)
+        }
     }
 
     /**
      * Compact single-line summary for the floating overlay status panel.
      *
-     * Always produces "Synced: X downloaded, Y already synced, Z skipped" (plus replaced/failed
-     * counts when non-zero), or "Sync failed: <error>" on fatal errors.
+     * Produces "Synced: X downloaded, [U instructions uploaded,] Y already synced, Z skipped"
+     * (plus replaced/failed/upload-error notes when non-zero), or "Sync failed: <error>" on
+     * fatal errors.
      */
     fun formatOverlaySummary(report: SyncReport): String {
         if (report.fatalError != null) {
@@ -86,13 +103,18 @@ object KoalaSyncFormatter {
         val alreadySynced = report.named(SyncOutcome.ALREADY_SYNCED).size
         val skipped = report.named(SyncOutcome.SKIPPED).size
         val failed = report.named(SyncOutcome.FAILED).size
+        val uploaded = report.uploadNamed(InstructionUploadOutcome.UPLOADED).size
+        val uploadFailed = report.uploadNamed(InstructionUploadOutcome.FAILED).size
 
         val parts = mutableListOf<String>()
         parts += "$downloaded downloaded"
         if (replaced > 0) parts += "$replaced replaced"
+        if (uploaded > 0) parts += "$uploaded instructions uploaded"
         parts += "$alreadySynced already synced"
         parts += "$skipped skipped"
-        if (failed > 0) parts += "$failed failed"
+        val totalFailed = failed + uploadFailed
+        if (totalFailed > 0) parts += "$totalFailed failed"
+        if (report.uploadError != null) parts += "upload error"
         return "Synced: ${parts.joinToString(", ")}"
     }
 }

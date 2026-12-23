@@ -36,6 +36,11 @@ class KoalaSongSyncer(
     private val authTimeoutMs: Long = KoalaSyncConstants.AUTH_TIMEOUT_MS,
     private val listTimeoutMs: Long = KoalaSyncConstants.LIST_TIMEOUT_MS,
     private val downloadTimeoutMs: Long = KoalaSyncConstants.DOWNLOAD_TIMEOUT_MS,
+    private val instructionsTarget: InstructionsUploadTarget? = null,
+    private val instructionStore: InstructionUploadStore? = null,
+    private val deviceName: String = "Android",
+    private val appVersion: String? = null,
+    private val uploadTimeoutMs: Long = KoalaSyncConstants.UPLOAD_TIMEOUT_MS,
     private val log: (String) -> Unit = {}
 ) {
 
@@ -87,18 +92,58 @@ class KoalaSongSyncer(
             items += result
         }
 
+        // Phase 5: Scan Koala songs for INSTRUCTIONS pad audio and upload to Drive instructions-inbox.
+        // Never blocks or invalidates Phase 4 downloads if upload fails.
+        val uploadRunResult = if (instructionsTarget != null && instructionStore != null) {
+            log("Instructions: scanning Koala/songs for INSTRUCTIONS pads…")
+            try {
+                val refreshedLocal = runCatching { folder.listChildren() }.getOrElse { local }
+                val uploader = KoalaInstructionsUploader(
+                    folder = folder,
+                    target = instructionsTarget,
+                    store = instructionStore,
+                    folderKey = folderKey,
+                    cacheDir = cacheDir,
+                    deviceName = deviceName,
+                    appVersion = appVersion,
+                    clock = clock,
+                    uploadTimeoutMs = uploadTimeoutMs,
+                    log = log
+                )
+                uploader.run(
+                    localEntries = refreshedLocal,
+                    syncedRecords = store.records(folderKey)
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                val diagnosed = KoalaInstructionsUploader.diagnoseUploadError(t)
+                log("Instructions upload error: $diagnosed")
+                InstructionsUploadRunResult(emptyList(), error = diagnosed)
+            }
+        } else {
+            InstructionsUploadRunResult(emptyList())
+        }
+
         val report = SyncReport(
             startedAtMs = startedAt,
             finishedAtMs = clock(),
             driveFileCount = driveFiles.size,
-            items = items
+            items = items,
+            uploadItems = uploadRunResult.items,
+            uploadError = uploadRunResult.error
         )
+        val uploadedCount = report.uploadNamed(InstructionUploadOutcome.UPLOADED).size
+        val uploadFailedCount = report.uploadNamed(InstructionUploadOutcome.FAILED).size
         log(
             "Sync done: ${report.named(SyncOutcome.DOWNLOADED).size} downloaded, " +
                 "${report.named(SyncOutcome.REPLACED).size} replaced, " +
                 "${report.named(SyncOutcome.ALREADY_SYNCED).size} already synced, " +
                 "${report.named(SyncOutcome.SKIPPED).size} skipped, " +
-                "${report.named(SyncOutcome.FAILED).size} failed"
+                "${report.named(SyncOutcome.FAILED).size} failed, " +
+                "$uploadedCount instructions uploaded" +
+                (if (uploadFailedCount > 0) ", $uploadFailedCount upload failed" else "") +
+                (if (report.uploadError != null) " (upload error)" else "")
         )
         return report
     }
@@ -205,6 +250,17 @@ class KoalaSongSyncer(
                     syncedAtMs = clock()
                 )
             )
+            // Record any baseline INSTRUCTIONS pad audio MD5 from Mark's freshly downloaded song
+            // so future non-instruction edits in Koala don't falsely upload Mark's placeholder pad.
+            if (instructionStore != null) {
+                KoalaInstructionsUploader.recordDownloadedBaseline(
+                    store = instructionStore,
+                    folderKey = folderKey,
+                    entry = entry,
+                    downloadedCacheFile = cacheFile,
+                    cacheDir = cacheDir
+                )
+            }
 
             val base = when {
                 existing != null -> "changed in Drive; replaced Macro Bar's copy"

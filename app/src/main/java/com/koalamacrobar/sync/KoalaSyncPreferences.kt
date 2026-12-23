@@ -25,7 +25,7 @@ data class KoalaGrant(
  * SharedPreferences-backed storage for Koala Sync: the persisted tree grant, the last probe
  * result, records of songs Macro Bar itself wrote, pending temp files, and a short log.
  */
-class KoalaSyncPreferences(context: Context) : SyncRecordStore {
+class KoalaSyncPreferences(context: Context) : SyncRecordStore, InstructionUploadStore {
 
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -77,6 +77,7 @@ class KoalaSyncPreferences(context: Context) : SyncRecordStore {
             .remove(KEY_LAST_SYNC_AT)
             .remove(KEY_LAST_SYNC_SUMMARY)
             .remove(KEY_RECORDS)
+            .remove(KEY_INSTRUCTION_RECORDS)
             .remove(KEY_PENDING)
             .commit()
         Unit
@@ -160,8 +161,30 @@ class KoalaSyncPreferences(context: Context) : SyncRecordStore {
 
     fun recordCount(folderKey: String?): Int = if (folderKey == null) 0 else records(folderKey).size
 
+    // ---- InstructionUploadStore --------------------------------------------------------
+
+    override fun instructionRecords(folderKey: String): List<InstructionSyncRecord> = synchronized(lock) {
+        allInstructionRecords().filter { it.folderKey == folderKey }
+    }
+
+    override fun upsertInstructionRecord(record: InstructionSyncRecord) = synchronized(lock) {
+        val updated = allInstructionRecords().filterNot {
+            it.folderKey == record.folderKey && it.songName.equals(record.songName, ignoreCase = true)
+        } + record
+        prefs.edit()
+            .putString(KEY_INSTRUCTION_RECORDS, KoalaSyncJson.encodeInstructionRecords(updated))
+            .commit()
+        Unit
+    }
+
+    fun uploadedInstructionCount(folderKey: String?): Int =
+        if (folderKey == null) 0 else instructionRecords(folderKey).count { it.uploadedAtMs > 0L }
+
     private fun allRecords(): List<SyncedSongRecord> =
         KoalaSyncJson.decodeRecords(prefs.getString(KEY_RECORDS, null))
+
+    private fun allInstructionRecords(): List<InstructionSyncRecord> =
+        KoalaSyncJson.decodeInstructionRecords(prefs.getString(KEY_INSTRUCTION_RECORDS, null))
 
     // ---- Log ---------------------------------------------------------------------------
 
@@ -195,6 +218,7 @@ class KoalaSyncPreferences(context: Context) : SyncRecordStore {
         private const val KEY_LAST_SYNC_AT = "last_sync_at"
         private const val KEY_LAST_SYNC_SUMMARY = "last_sync_summary"
         private const val KEY_RECORDS = "synced_records"
+        private const val KEY_INSTRUCTION_RECORDS = "instruction_records"
         private const val KEY_PENDING = "pending_partials"
         private const val KEY_LOG = "log_lines"
         const val MAX_LOG_LINES = 150

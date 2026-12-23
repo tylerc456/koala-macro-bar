@@ -1237,7 +1237,9 @@ class MainActivity : AppCompatActivity() {
             }
             else -> {
                 val tracked = koalaSyncPrefs.recordCount(grant?.folderKey)
-                "Ready to sync ($tracked song${if (tracked == 1) "" else "s"} tracked by Macro Bar)." to 0xFF34D399.toInt()
+                val uploaded = koalaSyncPrefs.uploadedInstructionCount(grant?.folderKey)
+                val uploadNote = if (uploaded > 0) ", $uploaded instructions uploaded" else ""
+                "Ready to sync ($tracked song${if (tracked == 1) "" else "s"} tracked$uploadNote)." to 0xFF34D399.toInt()
             }
         }
         koalaSyncGateReasonText.text = gateMessage
@@ -1290,9 +1292,10 @@ class MainActivity : AppCompatActivity() {
             }
         }
         append("Drive source: Agent Bridge (").append(KoalaSyncConstants.AGENT_BRIDGE_FOLDER_ID).append(")\n")
+        append("Instructions inbox: Agent Bridge/").append(KoalaSyncConstants.INSTRUCTIONS_INBOX_FOLDER_NAME).append('\n')
         append("Drive auth: ")
         if (driveSignedIn && hasReadOnlyScope) {
-            append("signed in as ").append(driveEmail ?: "Google account").append(" (drive.readonly OK)")
+            append("signed in as ").append(driveEmail ?: "Google account").append(" (drive.file + drive.readonly OK)")
         } else if (driveSignedIn) {
             append(driveEmail ?: "signed in").append(" (MISSING drive.readonly — enable under Explore Mode below)")
         } else if (driveEmail != null) {

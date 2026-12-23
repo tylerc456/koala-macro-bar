@@ -277,4 +277,39 @@ class KoalaSyncCoordinatorTest {
         )
         collectJob.cancel()
     }
+
+    @Test
+    fun uploadErrorFlagsCompletedEventWithErrorsWithoutBlockingDownloads() = runTest {
+        val coordinator = KoalaSyncCoordinator()
+        val events = mutableListOf<KoalaSyncOutcomeEvent>()
+        val collectJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            coordinator.outcomeEvents.collect { events += it }
+        }
+
+        coordinator.startSongSync(
+            scope = this,
+            snapshotProvider = { readySnapshot() },
+            onLog = {}
+        ) { _, _ ->
+            KoalaSongSyncRunOutput(
+                report = SyncReport(
+                    startedAtMs = 1_000L,
+                    finishedAtMs = 2_000L,
+                    driveFileCount = 1,
+                    items = listOf(SyncItemResult("A.koala", SyncOutcome.DOWNLOADED, "new")),
+                    uploadError = "Drive upload blocked (HTTP 403)"
+                )
+            )
+        }
+
+        advanceUntilIdle()
+
+        val completed = events.single() as KoalaSyncOutcomeEvent.Completed
+        assertTrue(completed.hasItemFailures)
+        assertEquals(
+            "Synced: 1 downloaded, 0 already synced, 0 skipped, upload error",
+            completed.overlaySummary
+        )
+        collectJob.cancel()
+    }
 }
