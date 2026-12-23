@@ -62,21 +62,37 @@
             android:layout_marginVertical="2dp"
             android:layout_weight="1" />
 
-        <!-- Bottom Koala sample pad label -->
-        <TextView
-            android:id="@+id/tvPadLabel"
+        <!-- Bottom Koala sample pad label: light bulb + IDEA when idle,
+             text-only status label in every other state -->
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:ellipsize="end"
             android:gravity="center"
-            android:includeFontPadding="false"
-            android:letterSpacing="0.03"
-            android:lineSpacingMultiplier="0.92"
-            android:maxLines="2"
-            android:text="@string/pad_label_instructions"
-            android:textAllCaps="true"
-            android:textColor="#1C1917"
-            android:textSize="9.5sp"
-            android:textStyle="bold" />
+            android:orientation="horizontal">
+
+            <ImageView
+                android:id="@+id/ivPadLightbulb"
+                android:layout_width="14dp"
+                android:layout_height="14dp"
+                android:layout_marginEnd="3dp"
+                android:contentDescription="@string/cd_pad_lightbulb"
+                android:src="@drawable/ic_pad_lightbulb" />
+
+            <TextView
+                android:id="@+id/tvPadLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:gravity="center"
+                android:includeFontPadding="false"
+                android:letterSpacing="0.03"
+                android:lineSpacingMultiplier="0.92"
+                android:maxLines="2"
+                android:text="@string/pad_label_idea"
+                android:textAllCaps="true"
+                android:textColor="#1C1917"
+                android:textSize="9.5sp"
+                android:textStyle="bold" />
+        </LinearLayout>
     </LinearLayout>
 </FrameLayout>
