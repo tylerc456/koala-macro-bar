@@ -741,7 +741,8 @@ class InstructionsPadControllerTest {
             }
         )
         controller.startLayoutCleanup()
-        advanceUntilIdle()
+        // Working state polls indefinitely; advanceUntilIdle would never return.
+        runCurrent()
         assertEquals(1, uploader.layoutCleanupCalls)
         assertEquals(0, recorder.startCount)
         assertTrue(controller.state.value is InstructionsPadState.Working)
