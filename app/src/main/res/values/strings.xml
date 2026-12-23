@@ -91,6 +91,9 @@
     <string name="pad_menu_explore">EXPLORE</string>
     <string name="pad_menu_stop_explore">STOP EXPLORE</string>
     <string name="pad_menu_stop">STOP</string>
+    <string name="pad_menu_layout_cleanup">🧹 Clean up layout</string>
+    <string name="pad_menu_layout_cleanup_confirm">Tap again to confirm cleanup</string>
+    <string name="pad_menu_layout_cleanup_detail">Rearranges pads: A lead, B bass, C chords, D drums. Adds emoji icons, sequences follow pads, backup kept.</string>
     <string name="pad_menu_auto_reload_on">Auto-reload in Koala: ON</string>
     <string name="pad_menu_auto_reload_off">Auto-reload in Koala: OFF</string>
     <string name="pad_menu_transparency_on">Semi-transparent when idle: ON</string>

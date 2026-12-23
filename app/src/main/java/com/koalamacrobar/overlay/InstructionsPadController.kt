@@ -144,6 +144,7 @@ class InstructionsPadController(
                 }
             }
             PadRetryAction.READY_SYNC -> startReadySyncAndReloadFlow()
+            PadRetryAction.LAYOUT_CLEANUP -> startLayoutCleanup(current.savedUploadState ?: InstructionsPadUploadState())
             PadRetryAction.RETRY_WAKE_PING -> {
                 val payload = current.savedWakePing
                 _state.value = InstructionsPadState.Working(
@@ -441,6 +442,94 @@ class InstructionsPadController(
             kind = PadErrorKind.RECORDING_FAILED,
             retryAction = PadRetryAction.START_RECORDING
         )
+    }
+
+    /**
+     * Long-press "Clean up layout": metadata-only handoff of the current song.
+     * No recording/mic. Upload -> baseline -> WORKING -> READY merge/reload on tap.
+     */
+    fun startLayoutCleanup(
+        retryState: InstructionsPadUploadState = InstructionsPadUploadState()
+    ) {
+        val current = _state.value
+        if (current !is InstructionsPadState.Idle && current !is InstructionsPadState.Error) return
+        if (!isDriveConfigured()) {
+            _state.value = InstructionsPadState.Error(
+                message = "Sign in to Google Drive in Koala Macro Bar setup first.",
+                kind = PadErrorKind.DRIVE_SETUP,
+                retryAction = PadRetryAction.OPEN_DRIVE_SETUP
+            )
+            return
+        }
+        cancelAllJobs()
+        _state.value = InstructionsPadState.Uploading(
+            phase = "Preparing layout cleanup…",
+            durationMs = 0L
+        )
+        activeJob = scope.launch {
+            try {
+                // Baseline before upload so READY only fires on Mark's cleaned publish.
+                val baselineFiles = withContext(ioDispatcher) {
+                    runCatching { listDriveSongs() }.getOrNull()?.getOrNull()
+                }
+                workingBaseline = baselineFiles?.let { DriveReadyDetector.snapshot(it) }
+                val outcome = withContext(ioDispatcher) {
+                    uploader.uploadLayoutCleanup(
+                        initialState = retryState,
+                        onPhase = { phase ->
+                            scope.launch {
+                                if (_state.value is InstructionsPadState.Uploading) {
+                                    _state.value = InstructionsPadState.Uploading(phase, 0L)
+                                }
+                            }
+                        }
+                    )
+                }
+                if (_state.value !is InstructionsPadState.Uploading) return@launch
+                when (outcome) {
+                    is LayoutCleanupUploadOutcome.Success -> {
+                        val result = outcome.result
+                        onStatusLog(
+                            "Pad layout cleanup sent for ${result.handoffSongName} -> inbox/${result.metadataFileName}"
+                        )
+                        workingSessionId = null
+                        lastReadyCheckMs = nowMs()
+                        enterWorkingState(null)
+                        if (wakePingSender != null) {
+                            launchWakePingFireAndForget(
+                                EmailWakePingPayload(
+                                    driveFileId = result.metadataFileId,
+                                    driveFileName = result.metadataFileName,
+                                    timestampIso = result.uploadedAtIso,
+                                    songName = result.handoffSongName.ifBlank { "unknown" },
+                                    instructionType = InstructionsPadUploader.INSTRUCTION_TYPE_LAYOUT_CLEANUP
+                                )
+                            )
+                        }
+                    }
+                    is LayoutCleanupUploadOutcome.Failure -> {
+                        onStatusLog("Pad layout cleanup upload failed: ${outcome.message}")
+                        _state.value = InstructionsPadState.Error(
+                            message = outcome.message,
+                            kind = if (outcome.isAuthError) PadErrorKind.DRIVE_SETUP else PadErrorKind.UPLOAD_FAILED,
+                            retryAction = PadRetryAction.LAYOUT_CLEANUP,
+                            savedUploadState = outcome.retryState
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                val msg = "Layout cleanup failed at upload: ${t.message ?: t.javaClass.simpleName}"
+                onStatusLog(msg)
+                _state.value = InstructionsPadState.Error(
+                    message = msg,
+                    kind = PadErrorKind.UPLOAD_FAILED,
+                    retryAction = PadRetryAction.LAYOUT_CLEANUP,
+                    savedUploadState = retryState
+                )
+            }
+        }
     }
 
     private fun startUpload(

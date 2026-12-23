@@ -125,6 +125,7 @@ enum class PadRetryAction {
     PRE_RECORD_SYNC,
     START_RECORDING,
     UPLOAD_RECORDING,
+    LAYOUT_CLEANUP,
     READY_SYNC,
     RETRY_WAKE_PING,
     OPEN_MIC_PERMISSION,
@@ -150,6 +151,23 @@ data class InstructionsPadUploadState(
     val handoffSongUploaded: Boolean = false,
     val relayBundleId: String? = null
 )
+
+data class LayoutCleanupUploadResult(
+    val metadataFileName: String,
+    val metadataFileId: String,
+    val handoffSongName: String,
+    val handoffSongFileName: String,
+    val uploadedAtIso: String
+)
+
+sealed interface LayoutCleanupUploadOutcome {
+    data class Success(val result: LayoutCleanupUploadResult) : LayoutCleanupUploadOutcome
+    data class Failure(
+        val message: String,
+        val retryState: InstructionsPadUploadState,
+        val isAuthError: Boolean = false
+    ) : LayoutCleanupUploadOutcome
+}
 
 data class InstructionsPadUploadResult(
     val voiceAskResult: VoiceAskUploadResult,
