@@ -106,6 +106,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var driveReadOnlyCheckBox: CheckBox
     private lateinit var legacyAskCheckBox: CheckBox
     private lateinit var exploreApprovalCheckBox: CheckBox
+    private lateinit var lockPadToKoalaCheckBox: CheckBox
     private lateinit var exploreApprovalStatusText: TextView
     private lateinit var showExploreBannerForPadCheckBox: CheckBox
     private lateinit var emailWakePingEnabledCheckBox: CheckBox
@@ -329,6 +330,7 @@ class MainActivity : AppCompatActivity() {
         driveReadOnlyCheckBox = findViewById(R.id.cbDriveReadOnlyScope)
         legacyAskCheckBox = findViewById(R.id.cbLegacyAskMuse)
         exploreApprovalCheckBox = findViewById(R.id.cbExploreApproval)
+        lockPadToKoalaCheckBox = findViewById(R.id.cbLockPadToKoala)
         exploreApprovalStatusText = findViewById(R.id.tvExploreApprovalStatus)
         showExploreBannerForPadCheckBox = findViewById(R.id.cbShowExploreBannerForPad)
         emailWakePingEnabledCheckBox = findViewById(R.id.cbEmailWakePingEnabled)
@@ -356,6 +358,8 @@ class MainActivity : AppCompatActivity() {
         driveReadOnlyCheckBox.isChecked = explorePrefs.includeReadOnlyScope
         legacyAskCheckBox.isChecked = explorePrefs.legacyAskOpensMuse
         exploreApprovalCheckBox.isChecked = explorePrefs.approvalPollingEnabled
+        lockPadToKoalaCheckBox.isChecked =
+            com.koalamacrobar.overlay.InstructionsPadPreferences(this).lockPadToKoala
         exploreApprovalStatusText.text =
             explorePrefs.lastApprovalStatus?.let { "Last approval: $it" } ?: ""
         showExploreBannerForPadCheckBox.isChecked = explorePrefs.showExploreBannerForPadSessions
@@ -519,6 +523,19 @@ class MainActivity : AppCompatActivity() {
             handleSaveWakePingEmail()
         }
 
+        lockPadToKoalaCheckBox.setOnCheckedChangeListener { _, isChecked ->
+            com.koalamacrobar.overlay.InstructionsPadPreferences(this).lockPadToKoala = isChecked
+            FloatingOverlayService.refreshPadVisibility(this)
+            if (!suppressExploreCheckboxToasts) {
+                Toast.makeText(
+                    this,
+                    if (isChecked) "Pad locked to Koala (hidden in other apps)."
+                    else "Pad visible in all apps.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
         exploreApprovalCheckBox.setOnCheckedChangeListener { _, isChecked ->
             explorePrefs.approvalPollingEnabled = isChecked
             Toast.makeText(
@@ -596,6 +613,8 @@ class MainActivity : AppCompatActivity() {
         suppressExploreCheckboxToasts = true
         koalaAutoReloadCheckBox.isChecked = koalaSyncPrefs.autoReloadAfterSync
         showExploreBannerForPadCheckBox.isChecked = explorePrefs.showExploreBannerForPadSessions
+        lockPadToKoalaCheckBox.isChecked =
+            com.koalamacrobar.overlay.InstructionsPadPreferences(this).lockPadToKoala
         emailWakePingEnabledCheckBox.isChecked = explorePrefs.emailWakePingEnabled
         if (!wakePingEmailEditText.hasFocus()) {
             wakePingEmailEditText.setText(explorePrefs.wakePingRecipientEmail)
@@ -804,7 +823,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         uiScope.launch {
-            val result = runCatching { driveAuthManager.getGmailSendAccessToken() }
+            val result = runCatching { driveAuthManager.forceRefreshGmailSendToken() }
             result.onSuccess {
                 Toast.makeText(
                     this@MainActivity,
@@ -1042,7 +1061,10 @@ class MainActivity : AppCompatActivity() {
                 authorizeGmailButton.text = getString(R.string.btn_authorize_gmail)
             }
             gmailGranted -> {
-                setStatusBadge(gmailAuthStatusText, true, "Authorized ($email)", "")
+                val scopes = driveAuthManager.grantedScopeUris()
+                    .joinToString(", ") { it.substringAfterLast('/') }
+                    .ifBlank { "via token" }
+                setStatusBadge(gmailAuthStatusText, true, "Authorized ($email) · scopes: $scopes", "")
                 authorizeGmailButton.text = "Verify Gmail"
             }
             else -> {

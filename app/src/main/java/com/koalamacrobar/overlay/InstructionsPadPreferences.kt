@@ -39,11 +39,19 @@ class InstructionsPadPreferences(context: Context) {
             prefs.edit().putBoolean(KEY_SEMI_TRANSPARENT_IDLE, value).apply()
         }
 
+    /** When true (default), floating pad only shows while Koala is foreground. */
+    var lockPadToKoala: Boolean
+        get() = prefs.getBoolean(KEY_LOCK_PAD_TO_KOALA, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_LOCK_PAD_TO_KOALA, value).apply()
+        }
+
     companion object {
         private const val PREFS_NAME = "koala_instructions_pad_prefs"
         private const val KEY_HAS_POSITION = "has_position"
         private const val KEY_PAD_X = "pad_x"
         private const val KEY_PAD_Y = "pad_y"
         private const val KEY_SEMI_TRANSPARENT_IDLE = "semi_transparent_idle"
+        private const val KEY_LOCK_PAD_TO_KOALA = "lock_pad_to_koala"
     }
 }

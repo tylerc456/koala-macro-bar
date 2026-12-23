@@ -341,8 +341,8 @@ class KoalaSongReloadRunnerTest {
             KoalaReloadConstants.RELOAD_FAILED_OVERLAY_MESSAGE,
             (result as KoalaReloadResult.Failed).overlayMessage
         )
-        // Only hamburger + LOAD fallback attempted; ZERO blind song row taps or blind Back presses.
-        assertEquals(2, driver.taps.size)
+        // Hamburger + LOAD fallback per attempt, retried once; ZERO blind song row taps.
+        assertEquals(4, driver.taps.size)
         assertEquals(0, driver.backCount)
     }
 
@@ -361,8 +361,107 @@ class KoalaSongReloadRunnerTest {
         val result = runner.reload(samplePlan(), sampleReport())
 
         assertTrue(result is KoalaReloadResult.Failed)
+        val failed = result as KoalaReloadResult.Failed
+        assertTrue("Expected step tag in reason: ${failed.reason}", failed.reason.contains("step=hamburger-menu:"))
+        assertFalse("Should not retry after foreground loss: ${failed.reason}", failed.reason.contains("after 1 retry"))
         assertEquals(1, driver.taps.size)
         assertEquals(0, driver.backCount)
+    }
+
+    @Test
+    fun normalizesToSequenceTabWhenHamburgerAbsentAndRecapturesSnapshot() = runTest {
+        val editorWithoutHamburger = UiTreeSnapshot(
+            packageName = KoalaReloadConstants.KOALA_PACKAGE_NAME,
+            nodes = listOf(
+                UiNodeSnapshot(text = "SAMPLE", bounds = UiBounds(20, 40, 260, 140)),
+                UiNodeSnapshot(text = "SEQUENCE", bounds = UiBounds(280, 40, 560, 140)),
+                UiNodeSnapshot(text = "PERFORM", bounds = UiBounds(580, 40, 860, 140))
+            ),
+            screenWidth = 1080,
+            screenHeight = 2340
+        )
+        val sequenceWithAccessibleHamburger = UiTreeSnapshot(
+            packageName = KoalaReloadConstants.KOALA_PACKAGE_NAME,
+            nodes = listOf(
+                UiNodeSnapshot(text = "SAMPLE", bounds = UiBounds(20, 40, 260, 140)),
+                UiNodeSnapshot(text = "SEQUENCE", bounds = UiBounds(280, 40, 560, 140)),
+                UiNodeSnapshot(text = "PERFORM", bounds = UiBounds(580, 40, 860, 140)),
+                // Placed intentionally away from fallback coords to verify recaptured node tap.
+                UiNodeSnapshot(contentDescription = "Menu", bounds = UiBounds(800, 180, 920, 280))
+            ),
+            screenWidth = 1080,
+            screenHeight = 2340
+        )
+
+        val driver = FakeKoalaUiDriver(
+            initialScreen = editorWithoutHamburger,
+            onTap = { screen, x, y ->
+                when {
+                    // SEQUENCE tab (280..560, 40..140)
+                    x in 280f..560f && y in 40f..140f -> sequenceWithAccessibleHamburger
+                    // Recaptured accessible hamburger node (800..920, 180..280)
+                    x in 800f..920f && y in 180f..280f -> hamburgerMenuScreen("MarkVMHouse")
+                    // LOAD node
+                    x in 720f..1020f && y in 310f..410f -> loadSongScreen(listOf("MarkVMHouse"))
+                    // Song row
+                    y in 480f..600f && x < 700f -> mainSampleScreen(bpmText = "122 BPM")
+                    else -> screen
+                }
+            }
+        )
+
+        val runner = KoalaSongReloadRunner(driver = driver, timeouts = fastTimeouts, delayFn = {})
+        val result = runner.reload(samplePlan(), sampleReport())
+
+        assertTrue("Expected Succeeded after SEQUENCE normalization, got $result", result is KoalaReloadResult.Succeeded)
+        assertEquals(ReloadVerification.Verified("122 BPM"), (result as KoalaReloadResult.Succeeded).verification)
+        // SEQUENCE tap + recaptured hamburger node tap + LOAD tap + song row tap
+        assertEquals(4, driver.taps.size)
+        assertEquals(420f, driver.taps[0].first, 1f)
+        assertEquals(860f, driver.taps[1].first, 1f)
+    }
+
+    @Test
+    fun retriesOnceOnTransientFailureAndSucceedsOnSecondAttempt() = runTest {
+        var hamburgerTaps = 0
+        val driver = FakeKoalaUiDriver(
+            initialScreen = mainSampleScreen(),
+            onTap = { screen, x, y ->
+                when {
+                    x in 920f..1040f && y in 40f..140f -> {
+                        hamburgerTaps++
+                        // First attempt fails to open menu; second attempt opens menu normally.
+                        if (hamburgerTaps == 1) screen else hamburgerMenuScreen("MarkVMHouse")
+                    }
+                    x in 720f..1020f && y in 310f..410f -> loadSongScreen(listOf("MarkVMHouse"))
+                    y in 480f..600f && x < 700f -> mainSampleScreen(bpmText = "130 BPM")
+                    else -> screen
+                }
+            }
+        )
+
+        val runner = KoalaSongReloadRunner(driver = driver, timeouts = fastTimeouts, delayFn = {})
+        val result = runner.reload(samplePlan(), sampleReport())
+
+        assertTrue("Expected Succeeded on 2nd attempt, got $result", result is KoalaReloadResult.Succeeded)
+        assertEquals(ReloadVerification.Verified("130 BPM"), (result as KoalaReloadResult.Succeeded).verification)
+        assertEquals(2, hamburgerTaps)
+    }
+
+    @Test
+    fun persistentFailureIncludesStepTagsAndFirstAttemptReason() = runTest {
+        val driver = FakeKoalaUiDriver(
+            initialScreen = mainSampleScreen(),
+            onTap = { screen, _, _ -> screen }
+        )
+
+        val runner = KoalaSongReloadRunner(driver = driver, timeouts = fastTimeouts, delayFn = {})
+        val result = runner.reload(samplePlan(), sampleReport())
+
+        assertTrue(result is KoalaReloadResult.Failed)
+        val failed = result as KoalaReloadResult.Failed
+        assertTrue("Expected step=hamburger-menu tag: ${failed.reason}", failed.reason.contains("step=hamburger-menu:"))
+        assertTrue("Expected retry summary: ${failed.reason}", failed.reason.contains("(after 1 retry; first: step=hamburger-menu:"))
     }
 
     @Test

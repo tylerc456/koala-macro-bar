@@ -55,11 +55,19 @@ object MacroExecutionBridge {
             serviceRef = null
             _serviceConnected.value = false
             _runState.value = MacroRunState.Idle
+            _foregroundPackage.value = null
         }
     }
 
     internal fun updateState(state: MacroRunState) {
         _runState.value = state
+    }
+
+    private val _foregroundPackage = MutableStateFlow<String?>(null)
+    val foregroundPackage: StateFlow<String?> = _foregroundPackage.asStateFlow()
+
+    internal fun notifyForegroundPackage(pkg: String?) {
+        _foregroundPackage.value = pkg
     }
 
     internal fun notifyKoalaForegrounded(timestampMs: Long = System.currentTimeMillis()) {

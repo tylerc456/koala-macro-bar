@@ -201,8 +201,11 @@ class GmailWakePingClientTest {
     }
 
     @Test
-    fun insufficientScope403DoesNotRetryAndFlagsAuthError() = runTest {
-        val tokens = FakeGmailTokenProvider(email = "tyler@gmail.com")
+    fun insufficientScope403RefreshesTokenOnceAndFlagsAuthError() = runTest {
+        val tokens = FakeGmailTokenProvider(
+            email = "tyler@gmail.com",
+            tokens = ArrayDeque(listOf("stale-tok", "fresh-tok"))
+        )
         var postCalls = 0
         var sleepCalls = 0
 
@@ -219,8 +222,110 @@ class GmailWakePingClientTest {
         assertTrue(outcome is WakePingOutcome.Failed)
         val failed = outcome as WakePingOutcome.Failed
         assertTrue(failed.isAuthError)
-        assertEquals(1, postCalls)
+        // Stale pre-consent cached token: invalidate + fresh token + one retry, no outer auth loop.
+        assertEquals(1, failed.attempts)
+        assertEquals(2, postCalls)
         assertEquals(0, sleepCalls)
+        assertEquals(listOf("stale-tok"), tokens.invalidatedTokens)
+        assertTrue(failed.message.contains("re-consent"))
+    }
+
+    @Test
+    fun insufficientScope403RefreshesTokenOnceAndSucceedsOnRetry() = runTest {
+        val tokens = FakeGmailTokenProvider(
+            email = "tyler@gmail.com",
+            tokens = ArrayDeque(listOf("stale-tok", "fresh-tok"))
+        )
+        val seenTokens = mutableListOf<String>()
+        var sleepCalls = 0
+
+        val client = GoogleGmailWakePingClient(
+            tokenProvider = tokens,
+            sleepFn = { sleepCalls++ },
+            httpPostExecutor = { _, token, _ ->
+                seenTokens += token
+                if (token == "stale-tok") {
+                    Result.failure(
+                        GmailHttpException(
+                            403,
+                            """{"error":{"status":"PERMISSION_DENIED","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}"""
+                        )
+                    )
+                } else {
+                    Result.success("""{"id":"msg_after_scope_refresh"}""")
+                }
+            }
+        )
+
+        val outcome = client.sendWakePing(samplePayload())
+        assertTrue("Expected Sent after scope refresh, got $outcome", outcome is WakePingOutcome.Sent)
+        val sent = outcome as WakePingOutcome.Sent
+        assertEquals("msg_after_scope_refresh", sent.messageId)
+        assertEquals(1, sent.attempts)
+        assertEquals(listOf("stale-tok", "fresh-tok"), seenTokens)
+        assertEquals(listOf("stale-tok"), tokens.invalidatedTokens)
+        assertEquals(0, sleepCalls)
+    }
+
+    @Test
+    fun apiNotEnabled403ExplainsCloudProjectFixWithoutTokenRefreshOrAuthLoop() = runTest {
+        val bodies = listOf(
+            """{"error":{"status":"PERMISSION_DENIED","details":[{"reason":"SERVICE_DISABLED"}]}}""",
+            """{"error":{"code":403,"errors":[{"reason":"accessNotConfigured"}],"status":"PERMISSION_DENIED"}}"""
+        )
+        for (body in bodies) {
+            val tokens = FakeGmailTokenProvider(email = "tyler@gmail.com")
+            var postCalls = 0
+            var sleepCalls = 0
+            val client = GoogleGmailWakePingClient(
+                tokenProvider = tokens,
+                sleepFn = { sleepCalls++ },
+                httpPostExecutor = { _, _, _ ->
+                    postCalls++
+                    Result.failure(GmailHttpException(403, body))
+                }
+            )
+            val outcome = client.sendWakePing(samplePayload())
+            assertTrue(outcome is WakePingOutcome.Failed)
+            val failed = outcome as WakePingOutcome.Failed
+            assertTrue(failed.message.contains("not enabled"))
+            assertFalse("API_NOT_ENABLED must not be flagged as user consent auth error", failed.isAuthError)
+            assertEquals(1, postCalls)
+            assertEquals(0, sleepCalls)
+            assertTrue(tokens.invalidatedTokens.isEmpty())
+        }
+    }
+
+    @Test
+    fun rateLimited403WithPermissionDeniedRetriesOnceAndIsNotAuthError() = runTest {
+        val tokens = FakeGmailTokenProvider(email = "tyler@gmail.com")
+        var postCalls = 0
+        var sleepCalls = 0
+
+        val client = GoogleGmailWakePingClient(
+            tokenProvider = tokens,
+            sleepFn = { sleepCalls++ },
+            httpPostExecutor = { _, _, _ ->
+                postCalls++
+                if (postCalls == 1) {
+                    Result.failure(
+                        GmailHttpException(
+                            403,
+                            """{"error":{"code":403,"status":"PERMISSION_DENIED","errors":[{"reason":"userRateLimitExceeded"}]}}"""
+                        )
+                    )
+                } else {
+                    Result.success("""{"id":"msg_after_rate_limit"}""")
+                }
+            }
+        )
+
+        val outcome = client.sendWakePing(samplePayload())
+        assertTrue("Expected Sent on rate-limit retry, got $outcome", outcome is WakePingOutcome.Sent)
+        assertEquals(2, (outcome as WakePingOutcome.Sent).attempts)
+        assertEquals(2, postCalls)
+        assertEquals(1, sleepCalls)
+        assertTrue(tokens.invalidatedTokens.isEmpty())
     }
 
     @Test
