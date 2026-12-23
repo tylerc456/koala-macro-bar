@@ -3,6 +3,7 @@ package com.koalamacrobar
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -14,6 +15,7 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -24,7 +26,6 @@ import com.koalamacrobar.data.MacroRepository
 import com.koalamacrobar.explore.DriveAuthException
 import com.koalamacrobar.explore.DriveAuthManager
 import com.koalamacrobar.explore.DriveFolder
-import com.koalamacrobar.explore.DriveRetryPolicy
 import com.koalamacrobar.explore.ExploreConstants
 import com.koalamacrobar.explore.ExploreForegroundService
 import com.koalamacrobar.explore.ExploreJsonCodec
@@ -36,17 +37,17 @@ import com.koalamacrobar.explore.GoogleDriveBridgeClient
 import com.koalamacrobar.overlay.FloatingOverlayService
 import com.koalamacrobar.service.MacroAccessibilityService
 import com.koalamacrobar.service.MacroExecutionBridge
-import com.koalamacrobar.sync.DriveKoalaSongSource
 import com.koalamacrobar.sync.KoalaGrant
-import com.koalamacrobar.sync.KoalaSongSyncer
 import com.koalamacrobar.sync.KoalaSyncConstants
 import com.koalamacrobar.sync.KoalaSyncFormatter
-import com.koalamacrobar.sync.KoalaSyncOperationController
+import com.koalamacrobar.sync.KoalaSyncManager
+import com.koalamacrobar.sync.KoalaSyncOperationKind
+import com.koalamacrobar.sync.KoalaSyncOutcomeEvent
 import com.koalamacrobar.sync.KoalaSyncPreferences
-import com.koalamacrobar.sync.KoalaTreeResolver
-import com.koalamacrobar.sync.KoalaWriteProbe
+import com.koalamacrobar.sync.KoalaSyncPreflight
+import com.koalamacrobar.sync.KoalaSyncPreflightResult
+import com.koalamacrobar.sync.KoalaSyncStartResult
 import com.koalamacrobar.sync.ProbeVerdict
-import com.koalamacrobar.sync.SafKoalaSongsFolder
 import com.koalamacrobar.update.ApkDownloadOutcome
 import com.koalamacrobar.update.ApkInstaller
 import com.koalamacrobar.update.GitHubAppUpdater
@@ -59,9 +60,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
 
@@ -70,10 +69,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var explorePrefs: ExplorePreferences
     private lateinit var driveAuthManager: DriveAuthManager
     private lateinit var driveClient: GoogleDriveBridgeClient
-    private lateinit var koalaSyncDriveClient: GoogleDriveBridgeClient
     private lateinit var appUpdater: GitHubAppUpdater
     private lateinit var koalaSyncPrefs: KoalaSyncPreferences
 
+    private lateinit var mainScrollView: ScrollView
+    private lateinit var cardKoalaSync: View
+    private lateinit var cardExploreDrive: View
     private lateinit var overlayStatusText: TextView
     private lateinit var a11yStatusText: TextView
     private lateinit var batteryStatusText: TextView
@@ -105,7 +106,7 @@ class MainActivity : AppCompatActivity() {
 
     private var flowJob: Job? = null
     private var updateJob: Job? = null
-    private val koalaSyncController = KoalaSyncOperationController()
+    private var isResumedForAuthRecovery: Boolean = false
     private var pendingInstallApk: File? = null
     private var pendingInstallTag: String? = null
 
@@ -181,21 +182,12 @@ class MainActivity : AppCompatActivity() {
         explorePrefs = ExplorePreferences(this)
         driveAuthManager = DriveAuthManager(this, explorePrefs)
         driveClient = GoogleDriveBridgeClient(tokenProvider = driveAuthManager)
-        koalaSyncDriveClient = GoogleDriveBridgeClient(
-            tokenProvider = driveAuthManager,
-            retryPolicy = DriveRetryPolicy(
-                maxAttempts = 2,
-                initialBackoffMs = 1_000L,
-                maxBackoffMs = 2_000L,
-                jitterRatio = 0.0
-            ),
-            httpClient = GoogleDriveBridgeClient.defaultHttpClient().newBuilder()
-                .callTimeout(60, TimeUnit.SECONDS)
-                .build()
-        )
         appUpdater = GitHubAppUpdater()
         koalaSyncPrefs = KoalaSyncPreferences(this)
 
+        mainScrollView = findViewById(R.id.mainScrollView)
+        cardKoalaSync = findViewById(R.id.cardKoalaSync)
+        cardExploreDrive = findViewById(R.id.cardExploreDrive)
         overlayStatusText = findViewById(R.id.tvOverlayStatus)
         a11yStatusText = findViewById(R.id.tvA11yStatus)
         batteryStatusText = findViewById(R.id.tvBatteryStatus)
@@ -293,7 +285,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         koalaClearLogButton.setOnClickListener {
-            koalaSyncPrefs.clearLog()
+            KoalaSyncManager.clearLog(this)
             refreshKoalaSyncUi()
         }
 
@@ -355,21 +347,44 @@ class MainActivity : AppCompatActivity() {
         }
 
         observeStates()
+        handleFocusIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleFocusIntent(intent)
     }
 
     override fun onResume() {
         super.onResume()
+        isResumedForAuthRecovery = true
         refreshPermissionStatuses()
         refreshExploreSetupUi()
         jsonEditor.setText(repository.readRawJson())
     }
 
+    override fun onPause() {
+        isResumedForAuthRecovery = false
+        super.onPause()
+    }
+
     override fun onDestroy() {
-        koalaSyncController.cancel()
         updateJob?.cancel()
         flowJob?.cancel()
         uiScope.cancel()
         super.onDestroy()
+    }
+
+    private fun handleFocusIntent(intent: Intent?) {
+        val target = when (intent?.getStringExtra(EXTRA_FOCUS_SECTION)) {
+            SECTION_KOALA_SYNC -> cardKoalaSync
+            SECTION_DRIVE_AUTH -> cardExploreDrive
+            else -> null
+        } ?: return
+        mainScrollView.post {
+            mainScrollView.smoothScrollTo(0, target.top)
+        }
     }
 
     private fun observeStates() {
@@ -398,6 +413,21 @@ class MainActivity : AppCompatActivity() {
                 repository.configFlow.collectLatest {
                     if (!jsonEditor.hasFocus()) {
                         jsonEditor.setText(repository.readRawJson())
+                    }
+                }
+            }
+            launch {
+                KoalaSyncManager.uiState.collectLatest {
+                    refreshKoalaSyncUi()
+                }
+            }
+            launch {
+                KoalaSyncManager.outcomeEvents.collect { event ->
+                    if (event is KoalaSyncOutcomeEvent.Error && isResumedForAuthRecovery) {
+                        val recoveryIntent = event.authRecoveryIntent as? Intent
+                        if (recoveryIntent != null) {
+                            driveConsentRecoveryLauncher.launch(recoveryIntent)
+                        }
                     }
                 }
             }
@@ -927,7 +957,7 @@ class MainActivity : AppCompatActivity() {
     // ---- Koala Sync --------------------------------------------------------------------
 
     private fun launchKoalaFolderPicker() {
-        if (koalaSyncController.isBusy) return
+        if (KoalaSyncManager.isBusy) return
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
             addFlags(
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or
@@ -940,231 +970,37 @@ class MainActivity : AppCompatActivity() {
             koalaFolderPickerLauncher.launch(intent)
         }.onFailure { error ->
             val msg = "Could not open folder picker: ${formatKoalaError(error)}"
-            appendKoalaLogLive("Grant failed: $msg")
+            KoalaSyncManager.appendLog(this, "Grant failed: $msg")
             Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             refreshKoalaSyncUi()
         }
     }
 
     private fun handleKoalaFolderGranted(treeUri: Uri, intentFlags: Int) {
-        if (koalaSyncController.isBusy) return
-
-        val previousGrant = koalaSyncPrefs.loadGrant()
-        if (previousGrant != null && previousGrant.treeUri != treeUri.toString()) {
-            releasePersistedPermission(Uri.parse(previousGrant.treeUri))
-        }
-
-        val rwFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-        var permissionNote: String? = null
-        try {
-            contentResolver.takePersistableUriPermission(treeUri, rwFlags)
-        } catch (rwError: SecurityException) {
-            val offeredFlags = intentFlags and rwFlags
-            val fallbackTaken = if (offeredFlags != 0) {
-                runCatching {
-                    contentResolver.takePersistableUriPermission(treeUri, offeredFlags)
-                }.isSuccess
-            } else {
-                false
-            }
-            permissionNote = if (fallbackTaken) {
-                "Persistable read+write refused (${rwError.message ?: rwError::class.java.simpleName}); " +
-                    "took offered flags only (0x${Integer.toHexString(offeredFlags)})."
-            } else {
-                "takePersistableUriPermission failed: ${formatKoalaError(rwError)}"
-            }
-        } catch (t: Throwable) {
-            permissionNote = "takePersistableUriPermission failed: ${formatKoalaError(t)}"
-        }
-
-        appendKoalaLogLive("Grant selected: inspecting $treeUri…")
-        koalaSyncController.launch(
-            scope = uiScope,
-            label = "Inspecting granted folder…",
-            onStateChanged = { refreshKoalaSyncUi() },
-            onError = { error ->
-                appendKoalaLogLive("Grant failed: ${formatKoalaError(error)}")
-            }
-        ) {
-            val resolved = withContext(Dispatchers.IO) {
-                KoalaTreeResolver.resolve(this@MainActivity, treeUri)
-            }
-            val combinedDetail = listOfNotNull(
-                permissionNote,
-                resolved.detail?.takeIf { it.isNotBlank() }
-            ).joinToString("\n").ifBlank { null }
-
-            val grant = resolved.copy(detail = combinedDetail)
-            koalaSyncPrefs.saveGrant(grant)
-
-            val songsSummary = if (grant.songsDocumentId != null) {
-                "songs found (id=${grant.songsDocumentId})"
-            } else {
-                "songs NOT found"
-            }
-            appendKoalaLogLive(
-                "Granted '${grant.treeName ?: "<unnamed>"}' authority=${grant.authority ?: "<none>"}; $songsSummary"
-            )
-            if (permissionNote != null) {
-                appendKoalaLogLive("Grant note: $permissionNote")
-            }
-        }
+        KoalaSyncManager.startGrantResolve(this, treeUri, intentFlags)
     }
 
     private fun handleKoalaResetGrant() {
-        if (koalaSyncController.isBusy) return
-        val existing = koalaSyncPrefs.loadGrant()
-        if (existing != null) {
-            releasePersistedPermission(Uri.parse(existing.treeUri))
+        if (KoalaSyncManager.resetGrant(this)) {
+            Toast.makeText(this, "Koala folder grant reset.", Toast.LENGTH_SHORT).show()
+            refreshKoalaSyncUi()
         }
-        koalaSyncPrefs.clearGrantAndState()
-        appendKoalaLogLive("Reset grant: released persisted URI permission and cleared stored state.")
-        Toast.makeText(this, "Koala folder grant reset.", Toast.LENGTH_SHORT).show()
-        refreshKoalaSyncUi()
     }
 
     private fun startKoalaWriteProbe() {
-        if (koalaSyncController.isBusy) return
-        val grant = koalaSyncPrefs.loadGrant()
-        val songsId = grant?.songsDocumentId
-        val folderKey = grant?.folderKey
-        if (grant == null || songsId == null || folderKey == null) {
+        if (!KoalaSyncManager.startWriteProbe(this)) {
             refreshKoalaSyncUi()
-            return
-        }
-        val treeUri = Uri.parse(grant.treeUri)
-        if (findPersistedPermission(treeUri) == null) {
-            appendKoalaLogLive("Write probe skipped: persisted URI permission was lost.")
-            refreshKoalaSyncUi()
-            return
-        }
-
-        appendKoalaLogLive("Write probe started in '${grant.songsName ?: KoalaSyncConstants.SONGS_FOLDER_NAME}' ($songsId)")
-        koalaTestWriteButton.text = getString(R.string.btn_koala_testing)
-        koalaSyncController.launch(
-            scope = uiScope,
-            label = "Running write probe…",
-            onStateChanged = { refreshKoalaSyncUi() },
-            onError = { error ->
-                val detail = formatKoalaError(error)
-                appendKoalaLogLive("Write probe failed: $detail")
-            },
-            onFinally = {
-                koalaTestWriteButton.text = getString(R.string.btn_koala_test_write)
-            }
-        ) {
-            val report = withContext(Dispatchers.IO) {
-                val folder = SafKoalaSongsFolder(this@MainActivity, treeUri, songsId)
-                KoalaWriteProbe(
-                    folder = folder,
-                    flagFormatter = SafKoalaSongsFolder::formatDocumentFlags
-                ).run()
-            }
-            koalaSyncPrefs.saveProbe(folderKey, report, System.currentTimeMillis())
-            appendKoalaLogLive("Write probe verdict: ${report.verdict.name} — ${report.summary}")
-            report.steps.filterNot { it.ok }.forEach { failed ->
-                appendKoalaLogLive("  FAIL ${failed.name}: ${failed.detail}")
-            }
         }
     }
 
     private fun startKoalaSongSync() {
-        if (koalaSyncController.isBusy) return
-        val grant = koalaSyncPrefs.loadGrant()
-        val songsId = grant?.songsDocumentId
-        val folderKey = grant?.folderKey
-        if (grant == null || songsId == null || folderKey == null) {
-            refreshKoalaSyncUi()
-            return
-        }
-        val probePassed = koalaSyncPrefs.probeFolderKey() == folderKey &&
-            koalaSyncPrefs.probeVerdict() == ProbeVerdict.PASSED
-        if (!probePassed) {
-            Toast.makeText(this, "Run 'Test write' and confirm it passes before syncing.", Toast.LENGTH_LONG).show()
-            refreshKoalaSyncUi()
-            return
-        }
-        val treeUri = Uri.parse(grant.treeUri)
-        if (findPersistedPermission(treeUri) == null) {
-            recordSyncFailure("Persisted URI permission was lost. Tap 'Grant Koala folder' again.")
-            refreshKoalaSyncUi()
-            return
-        }
-        if (!driveAuthManager.isSignedInWithRequiredScopes()) {
-            val msg = "Not signed in to Google Drive. Sign in under Explore Mode below first."
-            recordSyncFailure(msg)
-            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-            refreshKoalaSyncUi()
-            return
-        }
-        if (!explorePrefs.includeReadOnlyScope || !driveAuthManager.hasReadOnlyScope()) {
-            val msg =
-                "Missing 'drive.readonly' scope (required to read Mark's .koala files). " +
-                    "Check 'Include drive.readonly' under Explore Mode below and tap Sign In."
-            recordSyncFailure(msg)
-            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-            refreshKoalaSyncUi()
-            return
-        }
-
-        // Log immediately on tap before any auth or network work begins.
-        appendKoalaLogLive("Sync started (Drive folder ${KoalaSyncConstants.AGENT_BRIDGE_FOLDER_ID})")
-        koalaSyncNowButton.text = getString(R.string.btn_koala_syncing)
-        koalaSyncController.launch(
-            scope = uiScope,
-            label = "Syncing songs from Drive…",
-            onStateChanged = { refreshKoalaSyncUi() },
-            onError = { error ->
-                recordSyncFailure(formatKoalaError(error))
-            },
-            onFinally = {
-                koalaSyncNowButton.text = getString(R.string.btn_koala_sync_now)
+        when (val result = KoalaSyncManager.startSongSync(this)) {
+            KoalaSyncStartResult.Started,
+            KoalaSyncStartResult.AlreadyRunning -> Unit
+            is KoalaSyncStartResult.Blocked -> {
+                Toast.makeText(this, result.blocked.message, Toast.LENGTH_LONG).show()
+                refreshKoalaSyncUi()
             }
-        ) {
-            val (report, fatalCause) = withContext(Dispatchers.IO) {
-                val folder = SafKoalaSongsFolder(this@MainActivity, treeUri, songsId)
-                val source = DriveKoalaSongSource(
-                    driveClient = koalaSyncDriveClient,
-                    folderId = KoalaSyncConstants.AGENT_BRIDGE_FOLDER_ID,
-                    tokenProvider = driveAuthManager
-                )
-                val syncer = KoalaSongSyncer(
-                    folder = folder,
-                    source = source,
-                    store = koalaSyncPrefs,
-                    folderKey = folderKey,
-                    cacheDir = File(cacheDir, "koala_sync"),
-                    log = { line -> appendKoalaLogLive(line) }
-                )
-                syncer.run() to syncer.lastFatalCause
-            }
-
-            val summary = KoalaSyncFormatter.formatReport(
-                report = report,
-                readOnlyScopeEnabled = explorePrefs.includeReadOnlyScope && driveAuthManager.hasReadOnlyScope()
-            )
-            koalaSyncPrefs.lastSyncAtMs = report.finishedAtMs
-            koalaSyncPrefs.lastSyncSummary = summary
-
-            if (fatalCause is DriveAuthException && fatalCause.recoveryIntent != null) {
-                driveConsentRecoveryLauncher.launch(fatalCause.recoveryIntent)
-            }
-        }
-    }
-
-    private fun recordSyncFailure(message: String) {
-        val now = System.currentTimeMillis()
-        appendKoalaLogLive("Sync failed: $message")
-        koalaSyncPrefs.lastSyncAtMs = now
-        koalaSyncPrefs.lastSyncSummary =
-            "Last sync: ${KoalaSyncFormatter.formatTimestamp(now)}\nSync failed: $message"
-    }
-
-    private fun appendKoalaLogLive(message: String) {
-        koalaSyncPrefs.appendLog(message)
-        runOnUiThread {
-            if (isDestroyed || isFinishing) return@runOnUiThread
-            renderKoalaSyncLog()
         }
     }
 
@@ -1180,11 +1016,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshKoalaSyncUi() {
-        val busy = koalaSyncController.isBusy
-        val grant = koalaSyncPrefs.loadGrant()
-        val persisted = grant?.let { findPersistedPermission(Uri.parse(it.treeUri)) }
-        val driveSignedIn = driveAuthManager.isSignedInWithRequiredScopes()
-        val hasReadOnlyScope = explorePrefs.includeReadOnlyScope && driveAuthManager.hasReadOnlyScope()
+        val syncState = KoalaSyncManager.uiState.value
+        val busy = syncState.isBusy
+        val snapshot = KoalaSyncManager.readSnapshot(this)
+        val preflight = KoalaSyncPreflight.evaluate(snapshot)
+        val grant = snapshot.grant
+        val persisted = grant?.let { KoalaSyncManager.findPersistedPermission(this, Uri.parse(it.treeUri)) }
+        val driveSignedIn = snapshot.driveSignedIn
+        val hasReadOnlyScope = snapshot.hasReadOnlyScope
         val driveEmail = driveAuthManager.getSignedInEmail()
 
         // 1. Grant + Drive source details.
@@ -1197,8 +1036,8 @@ class MainActivity : AppCompatActivity() {
         )
 
         // 2. Write probe status (scoped to the currently granted folderKey).
-        val probeMatchesGrant = grant?.folderKey != null && koalaSyncPrefs.probeFolderKey() == grant.folderKey
-        val verdict = if (probeMatchesGrant) koalaSyncPrefs.probeVerdict() else null
+        val probeMatchesGrant = grant?.folderKey != null && snapshot.probeFolderKey == grant.folderKey
+        val verdict = if (probeMatchesGrant) snapshot.probeVerdict else null
         val probeText = if (probeMatchesGrant) koalaSyncPrefs.probeText() else null
 
         if (probeText != null && verdict != null) {
@@ -1216,10 +1055,20 @@ class MainActivity : AppCompatActivity() {
             koalaProbeResultText.setTextColor(0xFF94A3B8.toInt())
         }
 
-        // 3. Gate controls & explicit reason.
+        // 3. Gate controls & explicit reason (single source of truth via KoalaSyncPreflight).
         val canTestWrite = !busy && grant != null && persisted != null && grant.songsDocumentId != null
-        val probePassed = verdict == ProbeVerdict.PASSED
-        val canSync = canTestWrite && probePassed && driveSignedIn && hasReadOnlyScope
+        val canSync = !busy && preflight is KoalaSyncPreflightResult.Ready
+
+        koalaTestWriteButton.text = if (syncState.activeOperation == KoalaSyncOperationKind.WRITE_PROBE) {
+            getString(R.string.btn_koala_testing)
+        } else {
+            getString(R.string.btn_koala_test_write)
+        }
+        koalaSyncNowButton.text = if (syncState.isSyncing) {
+            getString(R.string.btn_koala_syncing)
+        } else {
+            getString(R.string.btn_koala_sync_now)
+        }
 
         setButtonAvailability(koalaGrantButton, !busy)
         setButtonAvailability(koalaResetGrantButton, !busy && grant != null)
@@ -1227,17 +1076,13 @@ class MainActivity : AppCompatActivity() {
         setButtonAvailability(koalaSyncNowButton, canSync)
 
         val (gateMessage, gateColor) = when {
-            busy -> (koalaSyncController.busyLabel ?: "Working…") to 0xFF38BDF8.toInt()
-            grant == null -> "Sync disabled: tap 'Grant Koala folder' and pick the Koala root." to 0xFFFBBF24.toInt()
-            persisted == null -> "Sync disabled: persisted folder permission was lost. Tap 'Grant Koala folder' again." to 0xFFFCA5A5.toInt()
-            grant.songsDocumentId == null -> "Sync disabled: no 'songs' folder found inside the granted tree." to 0xFFFCA5A5.toInt()
-            verdict == null -> "Sync disabled: tap 'Test write' first to check if Koala's provider accepts writes." to 0xFFFBBF24.toInt()
-            verdict == ProbeVerdict.READ_ONLY -> "Sync disabled: Koala's provider refused writes (read-only). See Write Probe below." to 0xFFFCA5A5.toInt()
-            verdict == ProbeVerdict.FAILED -> "Sync disabled: write probe did not pass. See Write Probe below." to 0xFFFCA5A5.toInt()
-            !driveSignedIn -> "Write probe passed. Sign in to Google Drive in the Explore Mode section below to enable Sync." to 0xFFFBBF24.toInt()
-            !hasReadOnlyScope -> "Sync disabled: 'drive.readonly' scope is required to read Mark's .koala files. Check 'Include drive.readonly' under Explore Mode below and tap Sign In." to 0xFFFBBF24.toInt()
+            busy -> (syncState.busyLabel ?: "Working…") to 0xFF38BDF8.toInt()
+            preflight is KoalaSyncPreflightResult.Blocked -> {
+                val color = if (preflight.reason.isSevere) 0xFFFCA5A5.toInt() else 0xFFFBBF24.toInt()
+                preflight.cardMessage to color
+            }
             else -> {
-                val tracked = koalaSyncPrefs.recordCount(grant.folderKey)
+                val tracked = koalaSyncPrefs.recordCount(grant?.folderKey)
                 "Ready to sync ($tracked song${if (tracked == 1) "" else "s"} tracked by Macro Bar)." to 0xFF34D399.toInt()
             }
         }
@@ -1303,26 +1148,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun findPersistedPermission(uri: Uri): android.content.UriPermission? =
-        contentResolver.persistedUriPermissions.firstOrNull { it.uri == uri }
-
-    private fun releasePersistedPermission(uri: Uri) {
-        val held = findPersistedPermission(uri)
-        var flags = 0
-        if (held != null) {
-            if (held.isReadPermission) flags = flags or Intent.FLAG_GRANT_READ_URI_PERMISSION
-            if (held.isWritePermission) flags = flags or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-        }
-        if (flags == 0) {
-            flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-        }
-        runCatching {
-            contentResolver.releasePersistableUriPermission(uri, flags)
-        }
-    }
-
     private fun setButtonAvailability(button: Button, enabled: Boolean) {
         button.isEnabled = enabled
         button.alpha = if (enabled) 1.0f else 0.45f
+    }
+
+    companion object {
+        const val EXTRA_FOCUS_SECTION = "com.koalamacrobar.extra.FOCUS_SECTION"
+        const val SECTION_KOALA_SYNC = "koala_sync"
+        const val SECTION_DRIVE_AUTH = "drive_auth"
+
+        fun createOpenIntent(context: Context, focusSection: String? = null): Intent =
+            Intent(context, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                if (focusSection != null) {
+                    putExtra(EXTRA_FOCUS_SECTION, focusSection)
+                }
+            }
     }
 }

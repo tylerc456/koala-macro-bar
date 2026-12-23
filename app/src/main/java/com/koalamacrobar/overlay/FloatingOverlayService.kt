@@ -37,6 +37,10 @@ import com.koalamacrobar.explore.ExploreSessionManager
 import com.koalamacrobar.explore.ExploreState
 import com.koalamacrobar.service.MacroExecutionBridge
 import com.koalamacrobar.service.MacroRunState
+import com.koalamacrobar.sync.KoalaSyncManager
+import com.koalamacrobar.sync.KoalaSyncOutcomeEvent
+import com.koalamacrobar.sync.KoalaSyncStartResult
+import com.koalamacrobar.sync.KoalaSyncUiState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -64,6 +68,7 @@ class FloatingOverlayService : Service() {
     private var macroButtonsContainer: LinearLayout? = null
     private var statusBadge: TextView? = null
     private var askButton: Button? = null
+    private var syncButton: Button? = null
     private var exploreButton: Button? = null
     private var stopButton: Button? = null
     private var accessibilityDot: View? = null
@@ -71,6 +76,8 @@ class FloatingOverlayService : Service() {
 
     private var isMinimized: Boolean = false
     private var calibrationController: CalibrationOverlayController? = null
+    private var syncStatusController: SyncStatusOverlayController? = null
+    private var trackingOverlaySync: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
@@ -123,6 +130,8 @@ class FloatingOverlayService : Service() {
     override fun onDestroy() {
         calibrationController?.dismiss()
         calibrationController = null
+        syncStatusController?.dismiss()
+        syncStatusController = null
         removeOverlayView()
         _isRunning.value = false
         serviceScope.cancel()
@@ -173,9 +182,16 @@ class FloatingOverlayService : Service() {
         macroButtonsContainer = view.findViewById(R.id.macroButtonsContainer)
         statusBadge = view.findViewById(R.id.tvPillStatus)
         askButton = view.findViewById(R.id.btnPillAsk)
+        syncButton = view.findViewById(R.id.btnPillSync)
         exploreButton = view.findViewById(R.id.btnPillExplore)
         stopButton = view.findViewById(R.id.btnPillStop)
         accessibilityDot = view.findViewById(R.id.viewA11yDot)
+        syncStatusController = SyncStatusOverlayController(
+            context = this,
+            windowManager = windowManager,
+            scope = serviceScope,
+            isExploreBannerShowing = { ExploreSessionManager.isRunning.value }
+        )
 
         val density = resources.displayMetrics.density
         val params = WindowManager.LayoutParams(
@@ -212,6 +228,10 @@ class FloatingOverlayService : Service() {
             handleAskButtonClick()
         }
 
+        syncButton?.setOnClickListener {
+            handleSyncButtonClick()
+        }
+
         exploreButton?.setOnClickListener {
             handleExploreButtonClick()
         }
@@ -226,7 +246,12 @@ class FloatingOverlayService : Service() {
         layoutParams = params
 
         renderMacroButtons(repository.currentConfig, MacroExecutionBridge.runState.value)
-        renderStatusControls(MacroExecutionBridge.runState.value, ExploreSessionManager.state.value)
+        renderSyncControls(KoalaSyncManager.uiState.value)
+        renderStatusControls(
+            MacroExecutionBridge.runState.value,
+            ExploreSessionManager.state.value,
+            KoalaSyncManager.uiState.value
+        )
         renderAccessibilityDot(MacroExecutionBridge.serviceConnected.value)
     }
 
@@ -239,26 +264,86 @@ class FloatingOverlayService : Service() {
 
         serviceScope.launch {
             MacroExecutionBridge.runState.collectLatest { state ->
-                renderStatusControls(state, ExploreSessionManager.state.value)
+                renderStatusControls(state, ExploreSessionManager.state.value, KoalaSyncManager.uiState.value)
                 renderMacroButtons(repository.currentConfig, state)
             }
         }
 
         serviceScope.launch {
             ExploreSessionManager.state.collectLatest { exploreState ->
-                renderStatusControls(MacroExecutionBridge.runState.value, exploreState)
+                renderStatusControls(MacroExecutionBridge.runState.value, exploreState, KoalaSyncManager.uiState.value)
             }
         }
 
         serviceScope.launch {
             ExploreSessionManager.isAskLaunching.collectLatest {
-                renderStatusControls(MacroExecutionBridge.runState.value, ExploreSessionManager.state.value)
+                renderStatusControls(
+                    MacroExecutionBridge.runState.value,
+                    ExploreSessionManager.state.value,
+                    KoalaSyncManager.uiState.value
+                )
             }
         }
 
         serviceScope.launch {
             MacroExecutionBridge.serviceConnected.collectLatest { connected ->
                 renderAccessibilityDot(connected)
+            }
+        }
+
+        serviceScope.launch {
+            var lastIsSyncing: Boolean? = null
+            KoalaSyncManager.uiState.collectLatest { syncState ->
+                renderSyncControls(syncState)
+                if (lastIsSyncing != syncState.isSyncing) {
+                    lastIsSyncing = syncState.isSyncing
+                    renderStatusControls(
+                        MacroExecutionBridge.runState.value,
+                        ExploreSessionManager.state.value,
+                        syncState
+                    )
+                }
+                if (trackingOverlaySync && syncState.isSyncing && calibrationController?.isShowing != true) {
+                    syncStatusController?.showSyncing(
+                        syncState.progressDetail ?: getString(R.string.btn_koala_syncing)
+                    )
+                }
+            }
+        }
+
+        serviceScope.launch {
+            KoalaSyncManager.outcomeEvents.collect { event ->
+                if (!trackingOverlaySync) return@collect
+                val canShowOverlay = calibrationController?.isShowing != true
+                when (event) {
+                    is KoalaSyncOutcomeEvent.Completed -> {
+                        trackingOverlaySync = false
+                        if (canShowOverlay) {
+                            syncStatusController?.showResult(
+                                summary = event.overlaySummary,
+                                hasItemFailures = event.hasItemFailures,
+                                onTapOpenLog = { openDashboard(MainActivity.SECTION_KOALA_SYNC) }
+                            )
+                        }
+                    }
+                    is KoalaSyncOutcomeEvent.Error -> {
+                        trackingOverlaySync = false
+                        if (canShowOverlay) {
+                            val focus = if (event.authRecoveryIntent != null) {
+                                MainActivity.SECTION_DRIVE_AUTH
+                            } else {
+                                MainActivity.SECTION_KOALA_SYNC
+                            }
+                            syncStatusController?.showError(
+                                message = event.message,
+                                onOpenMacroBar = { openDashboard(focus) }
+                            )
+                        }
+                    }
+                    is KoalaSyncOutcomeEvent.Blocked -> {
+                        // Handled synchronously from KoalaSyncManager.startSongSync() return value.
+                    }
+                }
             }
         }
     }
@@ -343,6 +428,39 @@ class FloatingOverlayService : Service() {
         ExploreForegroundService.startAsk(this)
     }
 
+    private fun handleSyncButtonClick() {
+        if (KoalaSyncManager.isBusy) return
+        trackingOverlaySync = true
+        when (val result = KoalaSyncManager.startSongSync(this)) {
+            KoalaSyncStartResult.AlreadyRunning -> {
+                trackingOverlaySync = false
+            }
+            KoalaSyncStartResult.Started -> {
+                if (trackingOverlaySync &&
+                    KoalaSyncManager.uiState.value.isSyncing &&
+                    calibrationController?.isShowing != true
+                ) {
+                    syncStatusController?.showSyncing(
+                        KoalaSyncManager.uiState.value.progressDetail ?: "Syncing songs from Drive…"
+                    )
+                }
+            }
+            is KoalaSyncStartResult.Blocked -> {
+                trackingOverlaySync = false
+                val focus = if (result.blocked.reason.focusDriveAuth) {
+                    MainActivity.SECTION_DRIVE_AUTH
+                } else {
+                    MainActivity.SECTION_KOALA_SYNC
+                }
+                syncStatusController?.showBlocked(
+                    title = result.blocked.title,
+                    message = result.blocked.message,
+                    onOpenMacroBar = { openDashboard(focus) }
+                )
+            }
+        }
+    }
+
     private fun handleExploreButtonClick() {
         if (!checkExplorePrerequisites()) return
         ExploreForegroundService.start(this)
@@ -378,13 +496,39 @@ class FloatingOverlayService : Service() {
         return true
     }
 
-    private fun openDashboard() {
-        val intent = Intent(this, MainActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        startActivity(intent)
+    private fun openDashboard(focusSection: String? = null) {
+        startActivity(MainActivity.createOpenIntent(this, focusSection))
     }
 
-    private fun renderStatusControls(macroState: MacroRunState, exploreState: ExploreState) {
+    private fun renderSyncControls(syncState: KoalaSyncUiState) {
+        val sync = syncButton ?: return
+        when {
+            syncState.isSyncing -> {
+                sync.text = getString(R.string.pill_btn_syncing)
+                sync.setBackgroundResource(R.drawable.bg_sync_btn_running)
+                sync.isEnabled = false
+                sync.alpha = 1.0f
+            }
+            syncState.isBusy -> {
+                sync.text = getString(R.string.pill_btn_sync)
+                sync.setBackgroundResource(R.drawable.bg_sync_btn)
+                sync.isEnabled = false
+                sync.alpha = 0.55f
+            }
+            else -> {
+                sync.text = getString(R.string.pill_btn_sync)
+                sync.setBackgroundResource(R.drawable.bg_sync_btn)
+                sync.isEnabled = true
+                sync.alpha = 1.0f
+            }
+        }
+    }
+
+    private fun renderStatusControls(
+        macroState: MacroRunState,
+        exploreState: ExploreState,
+        syncState: KoalaSyncUiState = KoalaSyncManager.uiState.value
+    ) {
         val badge = statusBadge ?: return
         val stop = stopButton ?: return
         val explore = exploreButton
@@ -411,6 +555,15 @@ class FloatingOverlayService : Service() {
             }
             stop.setBackgroundResource(R.drawable.bg_stop_btn_active)
             stop.alpha = 1.0f
+            return
+        }
+
+        if (syncState.isSyncing && macroState !is MacroRunState.Running) {
+            badge.visibility = View.VISIBLE
+            badge.text = "SYNC"
+            badge.setTextColor(0xFF38BDF8.toInt())
+            stop.setBackgroundResource(R.drawable.bg_stop_btn_idle)
+            stop.alpha = 0.78f
             return
         }
 
@@ -473,6 +626,8 @@ class FloatingOverlayService : Service() {
         if (calibrationController?.isShowing == true) return
         MacroExecutionBridge.stopMacro()
         ExploreForegroundService.stop(this)
+        trackingOverlaySync = false
+        syncStatusController?.dismiss()
         rootView?.visibility = View.GONE
 
         val controller = CalibrationOverlayController(
@@ -552,6 +707,8 @@ class FloatingOverlayService : Service() {
         ExploreForegroundService.stop(this)
         calibrationController?.dismiss()
         calibrationController = null
+        syncStatusController?.dismiss()
+        syncStatusController = null
         removeOverlayView()
         _isRunning.value = false
         stopForeground(STOP_FOREGROUND_REMOVE)

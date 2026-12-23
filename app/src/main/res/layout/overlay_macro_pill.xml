@@ -70,8 +70,8 @@
         <Button
             android:id="@+id/btnPillAsk"
             android:layout_width="match_parent"
-            android:layout_height="30dp"
-            android:layout_marginTop="6dp"
+            android:layout_height="28dp"
+            android:layout_marginTop="5dp"
             android:background="@drawable/bg_ask_btn"
             android:contentDescription="Start Explore Mode and open Muse microphone"
             android:minHeight="0dp"
@@ -83,12 +83,29 @@
             android:textSize="10sp"
             android:textStyle="bold" />
 
+        <!-- One-Tap Koala Song Sync Button -->
+        <Button
+            android:id="@+id/btnPillSync"
+            android:layout_width="match_parent"
+            android:layout_height="28dp"
+            android:layout_marginTop="5dp"
+            android:background="@drawable/bg_sync_btn"
+            android:contentDescription="@string/cd_pill_sync"
+            android:minHeight="0dp"
+            android:minWidth="0dp"
+            android:padding="0dp"
+            android:text="@string/pill_btn_sync"
+            android:textAllCaps="true"
+            android:textColor="#ECFEFF"
+            android:textSize="10sp"
+            android:textStyle="bold" />
+
         <!-- Explore Mode Button -->
         <Button
             android:id="@+id/btnPillExplore"
             android:layout_width="match_parent"
-            android:layout_height="30dp"
-            android:layout_marginTop="6dp"
+            android:layout_height="28dp"
+            android:layout_marginTop="5dp"
             android:background="@drawable/bg_explore_btn"
             android:contentDescription="Explore Mode"
             android:minHeight="0dp"
@@ -104,8 +121,8 @@
         <Button
             android:id="@+id/btnPillStop"
             android:layout_width="match_parent"
-            android:layout_height="32dp"
-            android:layout_marginTop="6dp"
+            android:layout_height="30dp"
+            android:layout_marginTop="5dp"
             android:background="@drawable/bg_stop_btn_idle"
             android:minHeight="0dp"
             android:minWidth="0dp"
