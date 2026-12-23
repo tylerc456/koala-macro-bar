@@ -175,8 +175,14 @@ class InstructionsPadUploaderTest {
 
     private class FakeRelay(private val fail: Boolean = false) : RelayBundleUploader {
         var uploadCount = 0
+        var lastMetadataJson: String? = null
+        var lastBundleEntries: List<String> = emptyList()
         override suspend fun uploadBundle(bundleFile: File, metadataJson: String): RelayUploadResult {
             uploadCount++
+            lastMetadataJson = metadataJson
+            lastBundleEntries = java.util.zip.ZipFile(bundleFile).use { zip ->
+                zip.entries().toList().map { it.name }
+            }
             if (fail) throw IOException("Simulated relay outage")
             assertTrue(bundleFile.exists() && bundleFile.length() > 0L)
             return RelayUploadResult("relay-bundle-1", bundleFile.length())
@@ -242,6 +248,96 @@ class InstructionsPadUploaderTest {
         )
         assertEquals("layout_cleanup", meta.getString("instruction_type"))
         assertEquals("Beat.koala", meta.getString("handoff_song_name"))
+    }
+
+    @Test
+    fun textInstructionRelaySuccessSkipsDriveNoAudio() = runTest {
+        val drive = FakeExploreDrive()
+        val inbox = FakeInboxTarget()
+        val relay = FakeRelay()
+        val songFile = File(tempFolder.newFolder("handoff_text"), "Beat.koala").apply {
+            writeBytes(byteArrayOf(1, 2, 3))
+        }
+        val uploader = InstructionsPadUploader(
+            voiceAskUploader = VoiceAskUploader(
+                drive = drive,
+                screenshotCapture = { Result.failure(IllegalStateException("unused")) },
+                tempDir = tempFolder.newFolder("shots_text"),
+                appVersion = "v1.0.0",
+                nowMs = { 1_797_991_800_000L },
+                nowIso = { "2026-12-23T02:10:00Z" },
+                sessionFolderNameFormatter = { "2026-12-23-0210" }
+            ),
+            inboxTarget = inbox,
+            tempDir = tempFolder.newFolder("pad_tmp_text"),
+            deviceName = "Pixel Test",
+            appVersion = "v1.0.0",
+            nowMs = { 1_797_991_800_000L },
+            captureCurrentSong = {
+                HandoffCapture(HandoffRecord("Beat.koala", "doc1", 1L, "md5", 3L), songFile)
+            },
+            relayUploaderProvider = { relay }
+        )
+        val outcome = uploader.uploadTextInstruction("  Add a gritty bassline  ")
+        assertTrue("Expected Success, got $outcome", outcome is LayoutCleanupUploadOutcome.Success)
+        val result = (outcome as LayoutCleanupUploadOutcome.Success).result
+        assertEquals("relay-bundle-1", result.relayBundleId)
+        assertEquals("Beat.koala", result.handoffSongName)
+        assertTrue(inbox.uploadedFiles.isEmpty() && inbox.uploadedTexts.isEmpty())
+        assertEquals(0, drive.createdSessionCount)
+        val meta = JSONObject(relay.lastMetadataJson!!)
+        assertEquals("text", meta.getString("instruction_type"))
+        assertEquals("Add a gritty bassline", meta.getString("instruction_text"))
+        assertFalse(meta.has("audio_file"))
+        assertTrue(relay.lastBundleEntries.contains("metadata.json"))
+        assertTrue(relay.lastBundleEntries.none { it.endsWith(".m4a") })
+        assertTrue(relay.lastBundleEntries.any { it.endsWith("Beat.koala") })
+    }
+
+    @Test
+    fun textInstructionRelayFailureFallsBackToDrive() = runTest {
+        val drive = FakeExploreDrive()
+        val inbox = FakeInboxTarget()
+        val relay = FakeRelay(fail = true)
+        val songFile = File(tempFolder.newFolder("handoff_text_fb"), "Beat.koala").apply {
+            writeBytes(byteArrayOf(1, 2, 3))
+        }
+        val uploader = InstructionsPadUploader(
+            voiceAskUploader = VoiceAskUploader(
+                drive = drive,
+                screenshotCapture = { Result.failure(IllegalStateException("unused")) },
+                tempDir = tempFolder.newFolder("shots_text_fb"),
+                appVersion = "v1.0.0",
+                nowMs = { 1_797_991_800_000L },
+                nowIso = { "2026-12-23T02:10:00Z" },
+                sessionFolderNameFormatter = { "2026-12-23-0210" }
+            ),
+            inboxTarget = inbox,
+            tempDir = tempFolder.newFolder("pad_tmp_text_fb"),
+            deviceName = "Pixel Test",
+            appVersion = "v1.0.0",
+            nowMs = { 1_797_991_800_000L },
+            captureCurrentSong = {
+                HandoffCapture(HandoffRecord("Beat.koala", "doc1", 1L, "md5", 3L), songFile)
+            },
+            relayUploaderProvider = { relay }
+        )
+        val outcome = uploader.uploadTextInstruction("Keep drums, add chords")
+        assertTrue("Expected Success, got $outcome", outcome is LayoutCleanupUploadOutcome.Success)
+        val result = (outcome as LayoutCleanupUploadOutcome.Success).result
+        assertEquals(null, result.relayBundleId)
+        assertEquals("text-instruction-20261223-021000.json", result.metadataFileName)
+        assertEquals(1, inbox.uploadedFiles.size)
+        val meta = JSONObject(inbox.uploadedTexts[result.metadataFileName]!!)
+        assertEquals("text", meta.getString("instruction_type"))
+        assertEquals("Keep drums, add chords", meta.getString("instruction_text"))
+    }
+
+    @Test
+    fun textInstructionBlankRejected() = runTest {
+        val outcome = createUploader(FakeExploreDrive(), FakeInboxTarget())
+            .uploadTextInstruction("   ")
+        assertTrue(outcome is LayoutCleanupUploadOutcome.Failure)
     }
 
     private fun createUploader(

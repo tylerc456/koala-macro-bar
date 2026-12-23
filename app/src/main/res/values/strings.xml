@@ -91,6 +91,11 @@
     <string name="pad_menu_explore">EXPLORE</string>
     <string name="pad_menu_stop_explore">STOP EXPLORE</string>
     <string name="pad_menu_stop">STOP</string>
+    <string name="pad_menu_text_instruction">✏️ Text instruction</string>
+    <string name="pad_text_instruction_title">Text instruction for Mark</string>
+    <string name="pad_text_instruction_hint">e.g. Add a gritty bassline, keep the drums</string>
+    <string name="pad_text_instruction_submit">Send</string>
+    <string name="pad_text_instruction_cancel">Cancel</string>
     <string name="pad_menu_layout_cleanup">🧹 Clean up layout</string>
     <string name="pad_menu_layout_cleanup_confirm">Tap again to confirm cleanup</string>
     <string name="pad_menu_layout_cleanup_detail">Rearranges pads: A lead, B bass, C chords, D drums. Adds emoji icons, sequences follow pads, backup kept.</string>

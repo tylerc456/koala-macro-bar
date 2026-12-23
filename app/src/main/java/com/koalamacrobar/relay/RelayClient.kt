@@ -149,17 +149,19 @@ class RelayClient(
          */
         fun buildBundleZip(
             outFile: File,
-            audioFile: File,
-            audioEntryName: String,
+            audioFile: File? = null,
+            audioEntryName: String? = null,
             metadataJson: String,
             handoffSongFile: File? = null,
             handoffEntryName: String? = null
         ): File {
             outFile.parentFile?.mkdirs()
             ZipOutputStream(outFile.outputStream().buffered()).use { zip ->
-                zip.putNextEntry(ZipEntry(audioEntryName))
-                audioFile.inputStream().use { it.copyTo(zip) }
-                zip.closeEntry()
+                if (audioFile != null && !audioEntryName.isNullOrBlank() && audioFile.exists()) {
+                    zip.putNextEntry(ZipEntry(audioEntryName))
+                    audioFile.inputStream().use { it.copyTo(zip) }
+                    zip.closeEntry()
+                }
                 zip.putNextEntry(ZipEntry("metadata.json"))
                 zip.write(metadataJson.toByteArray(Charsets.UTF_8))
                 zip.closeEntry()
