@@ -705,6 +705,24 @@
                 android:textColor="#CBD5E1"
                 android:textSize="11.5sp" />
 
+            <!-- Chat-approved Explore -->
+            <CheckBox
+                android:id="@+id/cbExploreApproval"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:checked="true"
+                android:text="Chat-approved Explore: Mark can start Explore after I tap Approve in Muse chat (5-min, single-use approval via Drive)"
+                android:textColor="#CBD5E1"
+                android:textSize="11.5sp" />
+
+            <TextView
+                android:id="@+id/tvExploreApprovalStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="#94A3B8"
+                android:textSize="11sp" />
+
             <!-- Agent Bridge Folder Row -->
             <LinearLayout
                 android:layout_width="match_parent"

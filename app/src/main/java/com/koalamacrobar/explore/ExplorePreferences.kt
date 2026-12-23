@@ -56,6 +56,25 @@ class ExplorePreferences(context: Context) {
             prefs.edit().putString(KEY_LAST_VOICE_ASK_SUMMARY, value).apply()
         }
 
+    /** Chat-approved Explore start: poll Drive for explore-approval.json. Default on. */
+    var approvalPollingEnabled: Boolean
+        get() = prefs.getBoolean(KEY_APPROVAL_POLLING_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_APPROVAL_POLLING_ENABLED, value).apply()
+        }
+
+    var lastApprovalNonce: String?
+        get() = prefs.getString(KEY_LAST_APPROVAL_NONCE, null)?.takeIf { it.isNotBlank() }
+        set(value) {
+            prefs.edit().putString(KEY_LAST_APPROVAL_NONCE, value).apply()
+        }
+
+    var lastApprovalStatus: String?
+        get() = prefs.getString(KEY_LAST_APPROVAL_STATUS, null)?.takeIf { it.isNotBlank() }
+        set(value) {
+            prefs.edit().putString(KEY_LAST_APPROVAL_STATUS, value).apply()
+        }
+
     fun saveBridgeFolder(folder: DriveFolder) {
         prefs.edit()
             .putString(KEY_BRIDGE_FOLDER_ID, folder.id.trim())
@@ -78,5 +97,8 @@ class ExplorePreferences(context: Context) {
         private const val KEY_LAST_SESSION_SUMMARY = "last_session_summary"
         private const val KEY_LEGACY_ASK_OPENS_MUSE = "legacy_ask_opens_muse"
         private const val KEY_LAST_VOICE_ASK_SUMMARY = "last_voice_ask_summary"
+        private const val KEY_APPROVAL_POLLING_ENABLED = "approval_polling_enabled"
+        private const val KEY_LAST_APPROVAL_NONCE = "last_approval_nonce"
+        private const val KEY_LAST_APPROVAL_STATUS = "last_approval_status"
     }
 }

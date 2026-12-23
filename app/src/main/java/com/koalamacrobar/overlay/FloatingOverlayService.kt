@@ -39,6 +39,9 @@ import com.koalamacrobar.data.MacroRepository
 import com.koalamacrobar.explore.AndroidVoiceRecorder
 import com.koalamacrobar.explore.DriveAuthManager
 import com.koalamacrobar.explore.DriveRetryPolicy
+import com.koalamacrobar.explore.ExploreApprovalDecision
+import com.koalamacrobar.explore.ExploreApprovalValidator
+import com.koalamacrobar.explore.ExploreConstants
 import com.koalamacrobar.explore.ExploreForegroundService
 import com.koalamacrobar.explore.ExplorePreferences
 import com.koalamacrobar.explore.ExploreSessionManager
@@ -124,6 +127,8 @@ class FloatingOverlayService : Service() {
     private var voiceAskOverlayController: VoiceAskOverlayController? = null
     private var voiceAskCoordinator: VoiceAskCoordinator? = null
     private var voiceAskStateJob: Job? = null
+    private var approvalPollJob: Job? = null
+    private var cachedExploreFolderId: String? = null
 
     private enum class GlowMode { NONE, IDLE, RECORDING, WORKING, READY }
 
@@ -175,6 +180,7 @@ class FloatingOverlayService : Service() {
             attachFloatingPad()
             observeFlows()
         }
+        startApprovalPolling()
 
         when (action) {
             ACTION_START_CALIBRATION -> openCalibrationMode()
@@ -221,6 +227,64 @@ class FloatingOverlayService : Service() {
         _isRunning.value = false
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    /**
+     * Chat-approved Explore: poll Agent Bridge/explore for explore-approval.json.
+     * Mark writes it only after Tyler taps Approve in Muse chat. Single-use
+     * nonce + 5-minute expiry; STOP banner always ends the session.
+     */
+    private fun startApprovalPolling() {
+        if (approvalPollJob?.isActive == true) return
+        approvalPollJob = serviceScope.launch(Dispatchers.IO) {
+            while (true) {
+                delay(APPROVAL_POLL_INTERVAL_MS)
+                runCatching { pollExploreApprovalOnce() }
+            }
+        }
+    }
+
+    private suspend fun pollExploreApprovalOnce() {
+        if (!explorePrefs.approvalPollingEnabled) return
+        if (ExploreSessionManager.isRunning.value) return
+        if (!driveAuthManager.isSignedInWithRequiredScopes()) return
+        val bridgeFolderId = explorePrefs.bridgeFolderId?.takeIf { it.isNotBlank() } ?: return
+        val drive = GoogleDriveBridgeClient(
+            tokenProvider = driveAuthManager,
+            retryPolicy = DriveRetryPolicy(maxAttempts = 1)
+        )
+        val exploreFolderId = cachedExploreFolderId
+            ?: drive.findOrCreateFolder(ExploreConstants.EXPLORE_SUBFOLDER_NAME, bridgeFolderId).id
+                .also { cachedExploreFolderId = it }
+        val file = drive.findFileByName(exploreFolderId, ExploreApprovalValidator.FILE_NAME)
+            ?: return
+        val approval = ExploreApprovalValidator.parse(drive.downloadText(file.id))
+        when (val decision = ExploreApprovalValidator.validate(
+            approval = approval,
+            nowEpochMs = System.currentTimeMillis(),
+            lastSeenNonce = explorePrefs.lastApprovalNonce,
+            enabled = explorePrefs.approvalPollingEnabled,
+            exploreAlreadyRunning = ExploreSessionManager.isRunning.value
+        )) {
+            is ExploreApprovalDecision.Accept -> {
+                explorePrefs.lastApprovalNonce = decision.approval.nonce
+                explorePrefs.lastApprovalStatus =
+                    "Approved: ${decision.approval.task}"
+                withContext(Dispatchers.Main.immediate) {
+                    Toast.makeText(
+                        this@FloatingOverlayService,
+                        "Explore approved: ${decision.approval.task}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    ExploreForegroundService.start(this@FloatingOverlayService)
+                }
+            }
+            is ExploreApprovalDecision.Reject -> {
+                if (approval != null && approval.nonce != explorePrefs.lastApprovalNonce) {
+                    explorePrefs.lastApprovalStatus = "Rejected: ${decision.reason}"
+                }
+            }
+        }
     }
 
     private fun startAsForeground(includeMicrophone: Boolean = false): Result<Unit> {
@@ -1558,6 +1622,7 @@ class FloatingOverlayService : Service() {
         const val ACTION_PAD_MIC_DENIED = "com.koalamacrobar.action.PAD_MIC_DENIED"
         private const val EXTRA_PERMANENTLY_DENIED = "extra_permanently_denied"
 
+        private const val APPROVAL_POLL_INTERVAL_MS = 10_000L
         private const val CHANNEL_ID = "koala_macro_bar_overlay"
         private const val NOTIFICATION_ID = 1042
 

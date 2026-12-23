@@ -103,6 +103,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var driveSignInOutButton: Button
     private lateinit var driveReadOnlyCheckBox: CheckBox
     private lateinit var legacyAskCheckBox: CheckBox
+    private lateinit var exploreApprovalCheckBox: CheckBox
+    private lateinit var exploreApprovalStatusText: TextView
     private lateinit var driveFolderStatusText: TextView
     private lateinit var exploreStatusText: TextView
     private lateinit var voiceAskStatusText: TextView
@@ -290,6 +292,8 @@ class MainActivity : AppCompatActivity() {
         driveSignInOutButton = findViewById(R.id.btnDriveSignInOut)
         driveReadOnlyCheckBox = findViewById(R.id.cbDriveReadOnlyScope)
         legacyAskCheckBox = findViewById(R.id.cbLegacyAskMuse)
+        exploreApprovalCheckBox = findViewById(R.id.cbExploreApproval)
+        exploreApprovalStatusText = findViewById(R.id.tvExploreApprovalStatus)
         driveFolderStatusText = findViewById(R.id.tvDriveFolderStatus)
         exploreStatusText = findViewById(R.id.tvExploreStatus)
         voiceAskStatusText = findViewById(R.id.tvVoiceAskStatus)
@@ -308,6 +312,9 @@ class MainActivity : AppCompatActivity() {
         exploreLogPathText.text = "Local log: ${ExploreLogStore(filesDir).logFile.absolutePath}"
         driveReadOnlyCheckBox.isChecked = explorePrefs.includeReadOnlyScope
         legacyAskCheckBox.isChecked = explorePrefs.legacyAskOpensMuse
+        exploreApprovalCheckBox.isChecked = explorePrefs.approvalPollingEnabled
+        exploreApprovalStatusText.text =
+            explorePrefs.lastApprovalStatus?.let { "Last approval: $it" } ?: ""
         koalaAutoReloadCheckBox.isChecked = koalaSyncPrefs.autoReloadAfterSync
 
         findViewById<Button>(R.id.btnGrantOverlay).setOnClickListener {
@@ -420,6 +427,19 @@ class MainActivity : AppCompatActivity() {
                     "ASK set to legacy mode (switches to Muse)."
                 } else {
                     "ASK set to overlay voice recording (never leaves Koala)."
+                },
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        exploreApprovalCheckBox.setOnCheckedChangeListener { _, isChecked ->
+            explorePrefs.approvalPollingEnabled = isChecked
+            Toast.makeText(
+                this,
+                if (isChecked) {
+                    "Chat-approved Explore on (pad service polls Drive)."
+                } else {
+                    "Chat-approved Explore off."
                 },
                 Toast.LENGTH_SHORT
             ).show()
