@@ -156,7 +156,9 @@ data class InstructionUploadItemResult(
     val songName: String,
     val outcome: InstructionUploadOutcome,
     val detail: String,
-    val uploadedFileName: String? = null
+    val uploadedFileName: String? = null,
+    val uploadedFileId: String? = null,
+    val uploadedAtIso: String? = null
 )
 
 /**

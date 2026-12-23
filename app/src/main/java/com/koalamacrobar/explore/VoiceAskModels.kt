@@ -49,6 +49,7 @@ data class VoiceAskCapturedScreen(
 data class VoiceAskUploadState(
     val sessionFolder: DriveFolder? = null,
     val audioUploaded: Boolean = false,
+    val audioFileId: String? = null,
     val askJsonUploaded: Boolean = false,
     val capturedScreen: VoiceAskCapturedScreen? = null,
     val screenshotAttempted: Boolean = false,
@@ -60,7 +61,8 @@ data class VoiceAskUploadResult(
     val sessionFolder: DriveFolder,
     val screenshotUploaded: Boolean,
     val screenWidth: Int?,
-    val screenHeight: Int?
+    val screenHeight: Int?,
+    val audioFileId: String? = null
 )
 
 sealed interface VoiceAskUploadOutcome {

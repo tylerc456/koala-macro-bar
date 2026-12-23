@@ -65,7 +65,8 @@ class SyncStatusOverlayController(
     fun showResult(
         summary: String,
         hasItemFailures: Boolean,
-        onTapOpenLog: () -> Unit
+        onTapOpenLog: () -> Unit,
+        brief: Boolean = false
     ) {
         cancelAutoDismiss()
         ensureAttached()
@@ -79,8 +80,12 @@ class SyncStatusOverlayController(
         titleView?.text = context.getString(
             if (hasItemFailures) R.string.sync_overlay_title_partial else R.string.sync_overlay_title_done
         )
-        messageView?.text = summary
-        hintView?.visibility = View.VISIBLE
+        messageView?.text = if (brief && !hasItemFailures) {
+            summary.lineSequence().firstOrNull()?.takeIf { it.isNotBlank() } ?: summary
+        } else {
+            summary
+        }
+        hintView?.visibility = if (brief && !hasItemFailures) View.GONE else View.VISIBLE
         dismissButton?.visibility = View.VISIBLE
         textArea?.isClickable = true
         textArea?.setOnClickListener {
@@ -101,6 +106,7 @@ class SyncStatusOverlayController(
 
         val dismissDelayMs = when {
             hasItemFailures -> ERROR_DISMISS_MS
+            brief -> BRIEF_SUCCESS_DISMISS_MS
             summary.contains('\n') -> DETAILED_SUCCESS_DISMISS_MS
             else -> SUCCESS_DISMISS_MS
         }
@@ -273,6 +279,7 @@ class SyncStatusOverlayController(
     }
 
     companion object {
+        const val BRIEF_SUCCESS_DISMISS_MS = 2_500L
         const val SUCCESS_DISMISS_MS = 5_000L
         const val DETAILED_SUCCESS_DISMISS_MS = 8_000L
         const val ERROR_DISMISS_MS = 8_000L

@@ -48,7 +48,11 @@ class InstructionsPadErrorController(
             onRetry()
         }
 
-        view.findViewById<Button>(R.id.btnPadErrorDismiss).setOnClickListener {
+        val dismissBtn = view.findViewById<Button>(R.id.btnPadErrorDismiss)
+        dismissBtn.text = context.getString(
+            if (error.uploadStillCounts) R.string.pad_error_continue_waiting else R.string.pad_error_dismiss
+        )
+        dismissBtn.setOnClickListener {
             dismissPopup()
             onDismissError()
         }
@@ -110,12 +114,14 @@ class InstructionsPadErrorController(
         PadErrorKind.RECORDING_FAILED -> context.getString(R.string.voice_ask_title_rec_error)
         PadErrorKind.UPLOAD_FAILED -> context.getString(R.string.voice_ask_title_upload_error)
         PadErrorKind.RELOAD_FAILED -> context.getString(R.string.sync_overlay_title_reload_failed)
+        PadErrorKind.WAKE_PING_FAILED -> context.getString(R.string.pad_error_title_wake_ping_failed)
     }
 
     private fun primaryButtonTextFor(action: PadRetryAction): String = when (action) {
         PadRetryAction.OPEN_MIC_PERMISSION -> context.getString(R.string.voice_ask_btn_grant_mic)
         PadRetryAction.OPEN_DRIVE_SETUP -> context.getString(R.string.voice_ask_btn_open_setup)
         PadRetryAction.OPEN_SYNC_SETUP -> context.getString(R.string.pad_error_btn_open_sync_setup)
+        PadRetryAction.RETRY_WAKE_PING -> context.getString(R.string.pad_error_btn_retry_ping)
         else -> context.getString(R.string.voice_ask_btn_retry)
     }
 }

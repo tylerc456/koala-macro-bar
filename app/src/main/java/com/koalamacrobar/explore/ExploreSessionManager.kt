@@ -19,11 +19,19 @@ object ExploreSessionManager {
     private val _isAskLaunching = MutableStateFlow(false)
     val isAskLaunching: StateFlow<Boolean> = _isAskLaunching.asStateFlow()
 
+    private val _isBannerVisible = MutableStateFlow(false)
+    val isBannerVisible: StateFlow<Boolean> = _isBannerVisible.asStateFlow()
+
+    private val _sessionOrigin = MutableStateFlow<ExploreSessionOrigin?>(null)
+    val sessionOrigin: StateFlow<ExploreSessionOrigin?> = _sessionOrigin.asStateFlow()
+
     internal fun updateState(newState: ExploreState) {
         _state.value = newState
         _isRunning.value = newState is ExploreState.Running
         if (newState !is ExploreState.Running) {
             _isAskLaunching.value = false
+            _isBannerVisible.value = false
+            _sessionOrigin.value = null
         }
     }
 
@@ -31,9 +39,19 @@ object ExploreSessionManager {
         _isAskLaunching.value = launching
     }
 
+    internal fun setBannerVisible(visible: Boolean) {
+        _isBannerVisible.value = visible
+    }
+
+    internal fun setSessionOrigin(origin: ExploreSessionOrigin?) {
+        _sessionOrigin.value = origin
+    }
+
     internal fun resetToIdle() {
         _state.value = ExploreState.Idle
         _isRunning.value = false
         _isAskLaunching.value = false
+        _isBannerVisible.value = false
+        _sessionOrigin.value = null
     }
 }

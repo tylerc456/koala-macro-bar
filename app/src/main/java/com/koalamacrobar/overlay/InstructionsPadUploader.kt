@@ -108,6 +108,7 @@ class InstructionsPadUploader(
         }
 
         // 2. Upload copy + metadata JSON to `Agent Bridge/instructions-inbox/`.
+        var uploadedAtIso = KoalaInstructionsUploader.formatIsoUtc(nowMs())
         val target = inboxTarget
         if (target != null) {
             try {
@@ -119,6 +120,7 @@ class InstructionsPadUploader(
                 }
 
                 val uploadEpochMs = nowMs()
+                uploadedAtIso = KoalaInstructionsUploader.formatIsoUtc(uploadEpochMs)
                 val baseName = state.inboxBaseName ?: run {
                     val stamp = KoalaInstructionsUploader.formatFileTimestamp(uploadEpochMs)
                     "${InstructionsPadConstants.PAD_INBOX_FILE_PREFIX}$stamp".also { name ->
@@ -132,13 +134,16 @@ class InstructionsPadUploader(
 
                 if (!state.inboxAudioUploaded) {
                     onPhase("Uploading $audioFileName…")
-                    target.uploadFile(
+                    val audioFileId = target.uploadFile(
                         parentId = inboxFolderId,
                         fileName = audioFileName,
                         mimeType = VoiceAskConstants.PROMPT_AUDIO_MIME_TYPE,
                         file = recording.audioFile
                     )
-                    state = state.copy(inboxAudioUploaded = true)
+                    state = state.copy(
+                        inboxAudioUploaded = true,
+                        inboxAudioFileId = audioFileId
+                    )
                 }
 
                 if (!state.inboxMetadataUploaded) {
@@ -151,7 +156,7 @@ class InstructionsPadUploader(
                         audioMd5 = audioMd5,
                         durationMs = recording.durationMs,
                         createdAtIso = recording.createdAtIso,
-                        uploadedAtIso = KoalaInstructionsUploader.formatIsoUtc(uploadEpochMs),
+                        uploadedAtIso = uploadedAtIso,
                         exploreSessionId = voiceResult.sessionFolder.name,
                         device = deviceName,
                         appVersion = appVersion
@@ -189,7 +194,9 @@ class InstructionsPadUploader(
         return InstructionsPadUploadOutcome.Success(
             InstructionsPadUploadResult(
                 voiceAskResult = voiceResult,
-                inboxAudioFileName = state.inboxAudioFileName
+                inboxAudioFileName = state.inboxAudioFileName,
+                inboxAudioFileId = state.inboxAudioFileId,
+                uploadedAtIso = uploadedAtIso
             )
         )
     }

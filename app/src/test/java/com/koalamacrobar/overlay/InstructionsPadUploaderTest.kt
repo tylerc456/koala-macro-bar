@@ -45,7 +45,10 @@ class InstructionsPadUploaderTest {
         assertTrue("Expected Success, got $outcome", outcome is InstructionsPadUploadOutcome.Success)
         val result = (outcome as InstructionsPadUploadOutcome.Success).result
         assertEquals("2026-12-23-0210", result.voiceAskResult.sessionFolder.name)
+        assertEquals("file_1", result.voiceAskResult.audioFileId)
         assertEquals("instructions-pad-20261223-021000.m4a", result.inboxAudioFileName)
+        assertEquals("inbox_audio_1", result.inboxAudioFileId)
+        assertEquals("2026-12-23T02:10:00Z", result.uploadedAtIso)
 
         // Explore session got prompt.m4a + ask.json + screenshot
         assertEquals(
