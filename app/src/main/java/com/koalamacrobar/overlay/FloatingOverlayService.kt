@@ -57,15 +57,19 @@ class FloatingOverlayService : Service() {
     private lateinit var repository: MacroRepository
     private lateinit var explorePrefs: ExplorePreferences
     private lateinit var driveAuthManager: DriveAuthManager
+    private lateinit var pillPrefs: PillPreferences
 
     private var rootView: View? = null
     private var pillContainer: View? = null
     private var minimizedBubble: View? = null
+    private var macroButtonsScroll: View? = null
     private var macroButtonsContainer: LinearLayout? = null
     private var statusBadge: TextView? = null
     private var askButton: Button? = null
     private var exploreButton: Button? = null
     private var stopButton: Button? = null
+    private var calibrateButton: View? = null
+    private var minimizeButton: View? = null
     private var accessibilityDot: View? = null
     private var layoutParams: WindowManager.LayoutParams? = null
 
@@ -78,6 +82,7 @@ class FloatingOverlayService : Service() {
         repository = MacroRepository.getInstance(this)
         explorePrefs = ExplorePreferences(this)
         driveAuthManager = DriveAuthManager(this, explorePrefs)
+        pillPrefs = PillPreferences(this)
         ensureNotificationChannel()
     }
 
@@ -111,6 +116,7 @@ class FloatingOverlayService : Service() {
             ACTION_START_CALIBRATION -> openCalibrationMode()
             ACTION_RELOAD_MACROS -> {
                 repository.reload()
+                applyOptionalButtonVisibility(pillPrefs.currentVisibility())
                 renderMacroButtons(repository.currentConfig, MacroExecutionBridge.runState.value)
             }
         }
@@ -170,11 +176,14 @@ class FloatingOverlayService : Service() {
 
         pillContainer = view.findViewById(R.id.pillExpandedContainer)
         minimizedBubble = view.findViewById(R.id.pillMinimizedBubble)
+        macroButtonsScroll = view.findViewById(R.id.macroButtonsScroll)
         macroButtonsContainer = view.findViewById(R.id.macroButtonsContainer)
         statusBadge = view.findViewById(R.id.tvPillStatus)
         askButton = view.findViewById(R.id.btnPillAsk)
         exploreButton = view.findViewById(R.id.btnPillExplore)
         stopButton = view.findViewById(R.id.btnPillStop)
+        calibrateButton = view.findViewById(R.id.btnPillCalibrate)
+        minimizeButton = view.findViewById(R.id.btnPillMinimize)
         accessibilityDot = view.findViewById(R.id.viewA11yDot)
 
         val density = resources.displayMetrics.density
@@ -200,11 +209,11 @@ class FloatingOverlayService : Service() {
             }
         }
 
-        view.findViewById<View>(R.id.btnPillMinimize).setOnClickListener {
+        minimizeButton?.setOnClickListener {
             setMinimized(true)
         }
 
-        view.findViewById<View>(R.id.btnPillCalibrate).setOnClickListener {
+        calibrateButton?.setOnClickListener {
             openCalibrationMode()
         }
 
@@ -220,6 +229,8 @@ class FloatingOverlayService : Service() {
             MacroExecutionBridge.stopMacro()
             ExploreForegroundService.stop(this)
         }
+
+        applyOptionalButtonVisibility(pillPrefs.currentVisibility())
 
         windowManager.addView(view, params)
         rootView = view
@@ -263,26 +274,54 @@ class FloatingOverlayService : Service() {
         }
     }
 
+    private fun applyOptionalButtonVisibility(visibility: PillButtonVisibility) {
+        val showCal = visibility.showCalibrate
+        val calView = calibrateButton
+        val calChanged = calView != null && (calView.visibility == View.VISIBLE) != showCal
+        calView?.visibility = if (showCal) View.VISIBLE else View.GONE
+
+        val minimize = minimizeButton
+        val lp = minimize?.layoutParams as? LinearLayout.LayoutParams
+        if (minimize != null && lp != null) {
+            val density = resources.displayMetrics.density
+            val targetWidth = if (showCal) {
+                (24 * density).roundToInt()
+            } else {
+                LinearLayout.LayoutParams.MATCH_PARENT
+            }
+            if (lp.width != targetWidth) {
+                lp.width = targetWidth
+                minimize.layoutParams = lp
+            }
+        }
+
+        if (calChanged) {
+            refreshOverlayLayout()
+        }
+    }
+
     private fun renderMacroButtons(config: MacroConfig, runState: MacroRunState) {
         val container = macroButtonsContainer ?: return
+        val scroll = macroButtonsScroll
         container.removeAllViews()
+
+        val visibleMacros = pillPrefs.currentVisibility().visibleMacros(config.macros)
+        if (visibleMacros.isEmpty()) {
+            val visibilityChanged = scroll != null && scroll.visibility != View.GONE
+            scroll?.visibility = View.GONE
+            if (visibilityChanged) {
+                refreshOverlayLayout()
+            }
+            return
+        }
+
+        val visibilityChanged = scroll != null && scroll.visibility != View.VISIBLE
+        scroll?.visibility = View.VISIBLE
 
         val activeMacroId = (runState as? MacroRunState.Running)?.macroId
         val density = resources.displayMetrics.density
 
-        if (config.macros.isEmpty()) {
-            val emptyLabel = TextView(this).apply {
-                text = getString(R.string.pill_no_macros)
-                setTextColor(0xFF94A3B8.toInt())
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                gravity = Gravity.CENTER
-                setPadding(0, (6 * density).roundToInt(), 0, (6 * density).roundToInt())
-            }
-            container.addView(emptyLabel)
-            return
-        }
-
-        for (macro in config.macros) {
+        for (macro in visibleMacros) {
             val isRunningThis = macro.id == activeMacroId
             val button = Button(this).apply {
                 text = macro.shortLabel
@@ -316,6 +355,18 @@ class FloatingOverlayService : Service() {
                 topMargin = (5 * density).roundToInt()
             }
             container.addView(button, lp)
+        }
+
+        if (visibilityChanged) {
+            refreshOverlayLayout()
+        }
+    }
+
+    private fun refreshOverlayLayout() {
+        val view = rootView
+        val params = layoutParams
+        if (view != null && params != null) {
+            runCatching { windowManager.updateViewLayout(view, params) }
         }
     }
 
