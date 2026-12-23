@@ -7,7 +7,24 @@
     <string name="notification_channel_name">Floating Macro Bar</string>
     <string name="notification_channel_desc">Keeps the always-on-top Koala Macro Bar overlay active.</string>
     <string name="overlay_notification_text">Floating macro toolbar is active.</string>
+    <string name="overlay_notification_recording_text">Recording voice ASK prompt for Mark…</string>
     <string name="action_close_bar">Close Bar</string>
+
+    <string name="voice_ask_title_recording">Recording for Mark</string>
+    <string name="voice_ask_title_ready">Ready to send</string>
+    <string name="voice_ask_title_sending">Sending to Mark…</string>
+    <string name="voice_ask_title_mic_needed">Mic permission needed</string>
+    <string name="voice_ask_title_setup_needed">Drive setup needed</string>
+    <string name="voice_ask_title_rec_error">Recording failed</string>
+    <string name="voice_ask_title_upload_error">Upload failed</string>
+    <string name="voice_ask_hint_recording">Speak now — Koala stays on screen.</string>
+    <string name="voice_ask_btn_stop_send">Stop &amp; Send</string>
+    <string name="voice_ask_btn_send">Send</string>
+    <string name="voice_ask_btn_sending">Sending…</string>
+    <string name="voice_ask_btn_retry">Retry</string>
+    <string name="voice_ask_btn_grant_mic">Grant Mic</string>
+    <string name="voice_ask_btn_open_setup">Open Setup</string>
+    <string name="voice_ask_legacy_checkbox">Legacy ASK: switch to Muse &amp; tap mic (disable overlay voice recorder)</string>
 
     <string name="explore_notification_channel_name">Explore Mode Session</string>
     <string name="explore_notification_channel_desc">Keeps an autonomous Explore Mode session running while bridging screenshots and actions via Google Drive.</string>

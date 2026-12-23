@@ -79,6 +79,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var a11yStatusText: TextView
     private lateinit var batteryStatusText: TextView
     private lateinit var notifStatusText: TextView
+    private lateinit var micStatusText: TextView
     private lateinit var toggleOverlayButton: Button
     private lateinit var toggleExploreButton: Button
     private lateinit var installedVersionText: TextView
@@ -98,8 +99,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var driveAccountStatusText: TextView
     private lateinit var driveSignInOutButton: Button
     private lateinit var driveReadOnlyCheckBox: CheckBox
+    private lateinit var legacyAskCheckBox: CheckBox
     private lateinit var driveFolderStatusText: TextView
     private lateinit var exploreStatusText: TextView
+    private lateinit var voiceAskStatusText: TextView
     private lateinit var exploreLogPathText: TextView
     private lateinit var jsonPathText: TextView
     private lateinit var jsonEditor: EditText
@@ -109,11 +112,64 @@ class MainActivity : AppCompatActivity() {
     private var isResumedForAuthRecovery: Boolean = false
     private var pendingInstallApk: File? = null
     private var pendingInstallTag: String? = null
+    private var pendingReturnToOverlayAfterMic: Boolean = false
 
     private val requestNotificationPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {
         refreshPermissionStatuses()
+    }
+
+    private val requestMicPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        refreshPermissionStatuses()
+        val returnToOverlay = pendingReturnToOverlayAfterMic
+        pendingReturnToOverlayAfterMic = false
+        if (granted) {
+            if (returnToOverlay) {
+                FloatingOverlayService.startVoiceAsk(this)
+                moveTaskToBack(true)
+            } else {
+                Toast.makeText(
+                    this,
+                    "Microphone permission granted for overlay Voice ASK.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        } else {
+            val permanentlyDenied = !shouldShowRequestPermissionRationale(
+                Manifest.permission.RECORD_AUDIO
+            )
+            if (returnToOverlay) {
+                FloatingOverlayService.notifyVoiceAskMicDenied(this, permanentlyDenied)
+            }
+            if (permanentlyDenied) {
+                AlertDialog.Builder(this)
+                    .setTitle("Microphone Permission Required")
+                    .setMessage(
+                        "Microphone access was denied. Enable Microphone in Android App Settings " +
+                            "to record voice prompts for Mark without leaving Koala."
+                    )
+                    .setPositiveButton("App Settings") { _, _ ->
+                        openAppSettings()
+                    }
+                    .setNegativeButton("Cancel") { _, _ ->
+                        if (returnToOverlay) {
+                            moveTaskToBack(true)
+                        }
+                    }
+                    .show()
+            } else if (returnToOverlay) {
+                moveTaskToBack(true)
+            } else {
+                Toast.makeText(
+                    this,
+                    "Microphone permission denied.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
     }
 
     private val googleSignInLauncher = registerForActivityResult(
@@ -177,6 +233,8 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        pendingReturnToOverlayAfterMic =
+            savedInstanceState?.getBoolean(STATE_RETURN_TO_OVERLAY_AFTER_MIC, false) ?: false
 
         repository = MacroRepository.getInstance(this)
         explorePrefs = ExplorePreferences(this)
@@ -192,6 +250,7 @@ class MainActivity : AppCompatActivity() {
         a11yStatusText = findViewById(R.id.tvA11yStatus)
         batteryStatusText = findViewById(R.id.tvBatteryStatus)
         notifStatusText = findViewById(R.id.tvNotifStatus)
+        micStatusText = findViewById(R.id.tvMicStatus)
         toggleOverlayButton = findViewById(R.id.btnToggleOverlay)
         toggleExploreButton = findViewById(R.id.btnToggleExplore)
         installedVersionText = findViewById(R.id.tvInstalledVersion)
@@ -211,8 +270,10 @@ class MainActivity : AppCompatActivity() {
         driveAccountStatusText = findViewById(R.id.tvDriveAccountStatus)
         driveSignInOutButton = findViewById(R.id.btnDriveSignInOut)
         driveReadOnlyCheckBox = findViewById(R.id.cbDriveReadOnlyScope)
+        legacyAskCheckBox = findViewById(R.id.cbLegacyAskMuse)
         driveFolderStatusText = findViewById(R.id.tvDriveFolderStatus)
         exploreStatusText = findViewById(R.id.tvExploreStatus)
+        voiceAskStatusText = findViewById(R.id.tvVoiceAskStatus)
         exploreLogPathText = findViewById(R.id.tvExploreLogPath)
         jsonPathText = findViewById(R.id.tvJsonPath)
         jsonEditor = findViewById(R.id.etMacrosJson)
@@ -227,6 +288,7 @@ class MainActivity : AppCompatActivity() {
         jsonPathText.text = repository.getFilePath()
         exploreLogPathText.text = "Local log: ${ExploreLogStore(filesDir).logFile.absolutePath}"
         driveReadOnlyCheckBox.isChecked = explorePrefs.includeReadOnlyScope
+        legacyAskCheckBox.isChecked = explorePrefs.legacyAskOpensMuse
 
         findViewById<Button>(R.id.btnGrantOverlay).setOnClickListener {
             openOverlaySettings()
@@ -242,6 +304,10 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.btnGrantNotif).setOnClickListener {
             requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        findViewById<Button>(R.id.btnGrantMic).setOnClickListener {
+            promptMicPermissionFromDashboard()
         }
 
         toggleOverlayButton.setOnClickListener {
@@ -307,6 +373,19 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        legacyAskCheckBox.setOnCheckedChangeListener { _, isChecked ->
+            explorePrefs.legacyAskOpensMuse = isChecked
+            Toast.makeText(
+                this,
+                if (isChecked) {
+                    "ASK set to legacy mode (switches to Muse)."
+                } else {
+                    "ASK set to overlay voice recording (never leaves Koala)."
+                },
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
         findViewById<Button>(R.id.btnPickOrCreateFolder).setOnClickListener {
             openDriveFolderPicker()
         }
@@ -348,12 +427,19 @@ class MainActivity : AppCompatActivity() {
 
         observeStates()
         handleFocusIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_RETURN_TO_OVERLAY_AFTER_MIC, pendingReturnToOverlayAfterMic)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         handleFocusIntent(intent)
+        handleIncomingIntent(intent)
     }
 
     override fun onResume() {
@@ -730,6 +816,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         renderExploreState(ExploreSessionManager.state.value)
+        val voiceAskSummary = explorePrefs.lastVoiceAskSummary
+        if (voiceAskSummary != null) {
+            voiceAskStatusText.visibility = View.VISIBLE
+            voiceAskStatusText.text = "Last Voice ASK: $voiceAskSummary"
+        } else {
+            voiceAskStatusText.visibility = View.GONE
+        }
         refreshKoalaSyncUi()
     }
 
@@ -773,6 +866,67 @@ class MainActivity : AppCompatActivity() {
             Manifest.permission.POST_NOTIFICATIONS
         ) == PackageManager.PERMISSION_GRANTED
         setStatusBadge(notifStatusText, notifGranted, "Granted", "Optional")
+
+        val micGranted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        setStatusBadge(micStatusText, micGranted, "Granted", "Required for ASK")
+    }
+
+    private fun handleIncomingIntent(incoming: Intent?) {
+        if (incoming?.getBooleanExtra(EXTRA_REQUEST_MIC_PERMISSION, false) != true) return
+        incoming.removeExtra(EXTRA_REQUEST_MIC_PERMISSION)
+        val returnToOverlay = incoming.getBooleanExtra(EXTRA_RETURN_TO_OVERLAY, false)
+        incoming.removeExtra(EXTRA_RETURN_TO_OVERLAY)
+
+        val micGranted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (micGranted) {
+            if (returnToOverlay) {
+                FloatingOverlayService.startVoiceAsk(this)
+                moveTaskToBack(true)
+            }
+            return
+        }
+
+        pendingReturnToOverlayAfterMic = returnToOverlay
+        requestMicPermission.launch(Manifest.permission.RECORD_AUDIO)
+    }
+
+    private fun promptMicPermissionFromDashboard() {
+        val micGranted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (micGranted) {
+            Toast.makeText(this, "Microphone permission is already granted.", Toast.LENGTH_SHORT)
+                .show()
+            return
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Allow Microphone Access?")
+            .setMessage(
+                "Koala Macro Bar uses your microphone only when you tap ASK to record a voice " +
+                    "prompt for Mark directly in the floating overlay — without leaving Koala."
+            )
+            .setPositiveButton("Allow") { _, _ ->
+                pendingReturnToOverlayAfterMic = false
+                requestMicPermission.launch(Manifest.permission.RECORD_AUDIO)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun openAppSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:$packageName")
+        )
+        startActivity(intent)
     }
 
     private fun setStatusBadge(view: TextView, ok: Boolean, okText: String, failText: String) {
@@ -1158,6 +1312,10 @@ class MainActivity : AppCompatActivity() {
         const val SECTION_KOALA_SYNC = "koala_sync"
         const val SECTION_DRIVE_AUTH = "drive_auth"
 
+        private const val EXTRA_REQUEST_MIC_PERMISSION = "extra_request_mic_permission"
+        private const val EXTRA_RETURN_TO_OVERLAY = "extra_return_to_overlay"
+        private const val STATE_RETURN_TO_OVERLAY_AFTER_MIC = "state_return_to_overlay_after_mic"
+
         fun createOpenIntent(context: Context, focusSection: String? = null): Intent =
             Intent(context, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -1165,5 +1323,13 @@ class MainActivity : AppCompatActivity() {
                     putExtra(EXTRA_FOCUS_SECTION, focusSection)
                 }
             }
+
+        fun launchMicPermissionRequest(context: Context) {
+            val intent = Intent(context, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(EXTRA_REQUEST_MIC_PERMISSION, true)
+                .putExtra(EXTRA_RETURN_TO_OVERLAY, true)
+            context.startActivity(intent)
+        }
     }
 }

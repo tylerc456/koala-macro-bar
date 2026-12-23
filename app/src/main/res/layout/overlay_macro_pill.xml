@@ -53,11 +53,13 @@
 
         <!-- Dynamic Macro Buttons Loaded from macros.json -->
         <ScrollView
+            android:id="@+id/macroButtonsScroll"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
             android:fadeScrollbars="true"
-            android:overScrollMode="never">
+            android:overScrollMode="never"
+            android:visibility="gone">
 
             <LinearLayout
                 android:id="@+id/macroButtonsContainer"
@@ -155,11 +157,12 @@
                 android:textAllCaps="true"
                 android:textColor="#38BDF8"
                 android:textSize="9.5sp"
-                android:textStyle="bold" />
+                android:textStyle="bold"
+                android:visibility="gone" />
 
             <Button
                 android:id="@+id/btnPillMinimize"
-                android:layout_width="24dp"
+                android:layout_width="match_parent"
                 android:layout_height="28dp"
                 android:background="@drawable/bg_tool_btn"
                 android:contentDescription="Minimize toolbar"
