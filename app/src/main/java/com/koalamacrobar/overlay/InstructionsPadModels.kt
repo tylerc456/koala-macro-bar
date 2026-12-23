@@ -15,6 +15,9 @@ object InstructionsPadConstants {
     /** Periodic Drive metadata poll interval while in [InstructionsPadState.Working] (30–60s range). */
     const val READY_POLL_INTERVAL_MS = 45_000L
 
+    /** Relay result poll interval while WORKING on a relay bundle (cheap 404 check). */
+    const val RELAY_POLL_INTERVAL_MS = 5_000L
+
     /** Minimum gap between Koala-foreground triggered Drive checks while in WORKING state. */
     const val FOREGROUND_CHECK_MIN_INTERVAL_MS = 5_000L
 
@@ -144,14 +147,17 @@ data class InstructionsPadUploadState(
     val inboxMetadataUploaded: Boolean = false,
     val handoffSongName: String? = null,
     val handoffSongFileName: String? = null,
-    val handoffSongUploaded: Boolean = false
+    val handoffSongUploaded: Boolean = false,
+    val relayBundleId: String? = null
 )
 
 data class InstructionsPadUploadResult(
     val voiceAskResult: VoiceAskUploadResult,
     val inboxAudioFileName: String?,
     val inboxAudioFileId: String? = null,
-    val uploadedAtIso: String? = null
+    val uploadedAtIso: String? = null,
+    /** Non-null when the bundle went through the Cloudflare relay instead of Drive. */
+    val relayBundleId: String? = null
 )
 
 sealed interface InstructionsPadUploadOutcome {
