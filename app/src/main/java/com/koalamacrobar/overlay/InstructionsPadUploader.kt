@@ -35,6 +35,15 @@ interface InstructionsPadAudioUploader {
         message = "Layout cleanup upload is not supported by this uploader.",
         retryState = initialState
     )
+
+    suspend fun uploadTextInstruction(
+        text: String,
+        initialState: InstructionsPadUploadState = InstructionsPadUploadState(),
+        onPhase: (String) -> Unit = {}
+    ): LayoutCleanupUploadOutcome = LayoutCleanupUploadOutcome.Failure(
+        message = "Text instruction upload is not supported by this uploader.",
+        retryState = initialState
+    )
 }
 
 /**
@@ -337,67 +346,152 @@ class InstructionsPadUploader(
     }
 
     /**
-     * Metadata-only layout-cleanup handoff: capture current song, upload it plus a
-     * metadata JSON with instruction_type=layout_cleanup to instructions-inbox.
-     * No audio, no Explore session. Retry state prevents duplicate song/metadata uploads.
+     * Metadata-only handoff (layout cleanup / text instruction): capture current
+     * song, ship it plus metadata JSON relay-first with Drive instructions-inbox
+     * fallback. No audio, no Explore session, no microphone.
      */
     override suspend fun uploadLayoutCleanup(
         initialState: InstructionsPadUploadState,
         onPhase: (String) -> Unit
+    ): LayoutCleanupUploadOutcome = uploadMetadataInstruction(
+        instructionType = INSTRUCTION_TYPE_LAYOUT_CLEANUP,
+        instructionText = null,
+        basePrefix = "layout-cleanup-",
+        label = "Layout cleanup",
+        initialState = initialState,
+        onPhase = onPhase
+    )
+
+    override suspend fun uploadTextInstruction(
+        text: String,
+        initialState: InstructionsPadUploadState,
+        onPhase: (String) -> Unit
     ): LayoutCleanupUploadOutcome {
-        val target = inboxTarget ?: return LayoutCleanupUploadOutcome.Failure(
-            message = "Layout cleanup failed at upload setup: instructions-inbox is not configured.",
-            retryState = initialState
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) {
+            return LayoutCleanupUploadOutcome.Failure(
+                message = "Text instruction is empty.",
+                retryState = initialState
+            )
+        }
+        return uploadMetadataInstruction(
+            instructionType = INSTRUCTION_TYPE_TEXT,
+            instructionText = trimmed,
+            basePrefix = "text-instruction-",
+            label = "Text instruction",
+            initialState = initialState,
+            onPhase = onPhase
         )
+    }
+
+    private suspend fun uploadMetadataInstruction(
+        instructionType: String,
+        instructionText: String?,
+        basePrefix: String,
+        label: String,
+        initialState: InstructionsPadUploadState,
+        onPhase: (String) -> Unit
+    ): LayoutCleanupUploadOutcome {
         var state = initialState
+        val uploadEpochMs = nowMs()
+        val uploadedAtIso = KoalaInstructionsUploader.formatIsoUtc(uploadEpochMs)
+        val baseName = state.inboxBaseName ?: run {
+            val stamp = KoalaInstructionsUploader.formatFileTimestamp(uploadEpochMs)
+            "$basePrefix$stamp".also { state = state.copy(inboxBaseName = it) }
+        }
+        val metadataFileName = "$baseName.json"
+
+        // Capture once; reused for relay bundle and (on relay failure) Drive upload.
+        var handoff: HandoffCapture? = null
+        if (!state.handoffSongUploaded) {
+            onPhase("Capturing current song…")
+            val captureFn = captureCurrentSong ?: return LayoutCleanupUploadOutcome.Failure(
+                message = "$label failed at capture: current-song capture is unavailable. Save the song in Koala and retry.",
+                retryState = state
+            )
+            handoff = runCatching { captureFn.invoke() }.getOrNull()
+                ?: return LayoutCleanupUploadOutcome.Failure(
+                    message = "$label failed at capture: no current Koala song found. Save the song in Koala and retry.",
+                    retryState = state
+                )
+            state = state.copy(
+                handoffSongName = handoff.record.songName,
+                handoffSongFileName = "handoff-$baseName-${handoff.record.songName}"
+            )
+        }
+        val metadataJson = serializeMetadataInstruction(
+            instructionType = instructionType,
+            instructionText = instructionText,
+            createdAtIso = uploadedAtIso,
+            uploadedAtIso = uploadedAtIso,
+            device = deviceName,
+            appVersion = appVersion,
+            handoffSongName = state.handoffSongName.orEmpty(),
+            handoffSongFile = state.handoffSongFileName.orEmpty()
+        )
+
+        // Relay-first when enabled; any failure falls through to Drive.
+        val relay = relayUploaderProvider?.invoke()
+        if (relay != null && state.relayBundleId == null && !state.inboxMetadataUploaded) {
+            val relayOutcome = runCatching {
+                val bundleFile = File(tempDir.apply { mkdirs() }, "$baseName-relay.zip")
+                try {
+                    onPhase("Uploading via relay…")
+                    RelayClient.buildBundleZip(
+                        outFile = bundleFile,
+                        metadataJson = metadataJson,
+                        handoffSongFile = handoff?.baseFile,
+                        handoffEntryName = state.handoffSongFileName
+                    )
+                    relay.uploadBundle(bundleFile, metadataJson)
+                } finally {
+                    runCatching { bundleFile.delete() }
+                }
+            }
+            relayOutcome.getOrNull()?.let { uploaded ->
+                return LayoutCleanupUploadOutcome.Success(
+                    LayoutCleanupUploadResult(
+                        metadataFileName = metadataFileName,
+                        metadataFileId = "",
+                        handoffSongName = state.handoffSongName.orEmpty(),
+                        handoffSongFileName = state.handoffSongFileName.orEmpty(),
+                        uploadedAtIso = uploadedAtIso,
+                        relayBundleId = uploaded.bundleId
+                    )
+                )
+            }
+            relayOutcome.exceptionOrNull()?.let { err ->
+                if (err is CancellationException) throw err
+                onPhase("Relay failed (${err.message ?: err.javaClass.simpleName}); using Drive…")
+            }
+        }
+
+        val target = inboxTarget ?: return LayoutCleanupUploadOutcome.Failure(
+            message = "$label failed at upload setup: instructions-inbox is not configured.",
+            retryState = state
+        )
         return try {
             val inboxFolderId = state.inboxFolderId ?: run {
                 onPhase("Resolving ${KoalaSyncConstants.INSTRUCTIONS_INBOX_FOLDER_NAME}…")
                 target.resolveInboxFolderId().also { state = state.copy(inboxFolderId = it) }
             }
-            val uploadEpochMs = nowMs()
-            val uploadedAtIso = KoalaInstructionsUploader.formatIsoUtc(uploadEpochMs)
-            val baseName = state.inboxBaseName ?: run {
-                val stamp = KoalaInstructionsUploader.formatFileTimestamp(uploadEpochMs)
-                "layout-cleanup-$stamp".also { state = state.copy(inboxBaseName = it) }
-            }
             if (!state.handoffSongUploaded) {
-                onPhase("Capturing current song…")
-                val captureFn = captureCurrentSong ?: return LayoutCleanupUploadOutcome.Failure(
-                    message = "Layout cleanup failed at capture: current-song capture is unavailable. Save the song in Koala and retry.",
+                val song = handoff ?: return LayoutCleanupUploadOutcome.Failure(
+                    message = "$label failed at capture: no current Koala song found. Save the song in Koala and retry.",
                     retryState = state
                 )
-                val handoff = runCatching { captureFn.invoke() }.getOrNull()
-                    ?: return LayoutCleanupUploadOutcome.Failure(
-                        message = "Layout cleanup failed at capture: no current Koala song found. Save the song in Koala and retry.",
-                        retryState = state
-                    )
-                val songFileName = "handoff-$baseName-${handoff.record.songName}"
-                onPhase("Uploading ${handoff.record.songName}…")
+                onPhase("Uploading ${song.record.songName}…")
                 target.uploadFile(
                     parentId = inboxFolderId,
-                    fileName = songFileName,
+                    fileName = state.handoffSongFileName.orEmpty(),
                     mimeType = "application/octet-stream",
-                    file = handoff.baseFile
+                    file = song.baseFile
                 )
-                state = state.copy(
-                    handoffSongName = handoff.record.songName,
-                    handoffSongFileName = songFileName,
-                    handoffSongUploaded = true
-                )
+                state = state.copy(handoffSongUploaded = true)
             }
-            val metadataFileName = "$baseName.json"
             var metadataFileId = state.inboxAudioFileId
             if (!state.inboxMetadataUploaded) {
                 onPhase("Uploading $metadataFileName…")
-                val metadataJson = serializeLayoutCleanupMetadata(
-                    createdAtIso = uploadedAtIso,
-                    uploadedAtIso = uploadedAtIso,
-                    device = deviceName,
-                    appVersion = appVersion,
-                    handoffSongName = state.handoffSongName.orEmpty(),
-                    handoffSongFile = state.handoffSongFileName.orEmpty()
-                )
                 metadataFileId = target.uploadText(
                     parentId = inboxFolderId,
                     fileName = metadataFileName,
@@ -419,14 +513,14 @@ class InstructionsPadUploader(
             throw e
         } catch (e: DriveAuthException) {
             LayoutCleanupUploadOutcome.Failure(
-                message = "Layout cleanup failed at upload: " +
+                message = "$label failed at upload: " +
                     (e.message ?: "Google Drive sign-in expired. Re-authenticate and retry."),
                 retryState = state,
                 isAuthError = true
             )
         } catch (t: Throwable) {
             LayoutCleanupUploadOutcome.Failure(
-                message = "Layout cleanup failed at upload: ${KoalaInstructionsUploader.diagnoseUploadError(t)}",
+                message = "$label failed at upload: ${KoalaInstructionsUploader.diagnoseUploadError(t)}",
                 retryState = state
             )
         }
@@ -434,6 +528,7 @@ class InstructionsPadUploader(
 
     companion object {
         const val INSTRUCTION_TYPE_LAYOUT_CLEANUP = "layout_cleanup"
+        const val INSTRUCTION_TYPE_TEXT = "text"
 
         fun serializeLayoutCleanupMetadata(
             createdAtIso: String,
@@ -442,9 +537,49 @@ class InstructionsPadUploader(
             appVersion: String,
             handoffSongName: String,
             handoffSongFile: String
+        ): String = serializeMetadataInstruction(
+            instructionType = INSTRUCTION_TYPE_LAYOUT_CLEANUP,
+            instructionText = null,
+            createdAtIso = createdAtIso,
+            uploadedAtIso = uploadedAtIso,
+            device = device,
+            appVersion = appVersion,
+            handoffSongName = handoffSongName,
+            handoffSongFile = handoffSongFile
+        )
+
+        fun serializeTextInstructionMetadata(
+            instructionText: String,
+            createdAtIso: String,
+            uploadedAtIso: String,
+            device: String,
+            appVersion: String,
+            handoffSongName: String,
+            handoffSongFile: String
+        ): String = serializeMetadataInstruction(
+            instructionType = INSTRUCTION_TYPE_TEXT,
+            instructionText = instructionText,
+            createdAtIso = createdAtIso,
+            uploadedAtIso = uploadedAtIso,
+            device = device,
+            appVersion = appVersion,
+            handoffSongName = handoffSongName,
+            handoffSongFile = handoffSongFile
+        )
+
+        fun serializeMetadataInstruction(
+            instructionType: String,
+            instructionText: String?,
+            createdAtIso: String,
+            uploadedAtIso: String,
+            device: String,
+            appVersion: String,
+            handoffSongName: String,
+            handoffSongFile: String
         ): String = JSONObject().apply {
             put("source", "instructions_pad")
-            put("instruction_type", INSTRUCTION_TYPE_LAYOUT_CLEANUP)
+            put("instruction_type", instructionType)
+            if (!instructionText.isNullOrBlank()) put("instruction_text", instructionText)
             put("upload_kind", "metadata")
             put("pad_label", KoalaSyncConstants.INSTRUCTIONS_PAD_LABEL)
             put("pad_index", KoalaSyncConstants.INSTRUCTIONS_FALLBACK_PAD_INDEX)

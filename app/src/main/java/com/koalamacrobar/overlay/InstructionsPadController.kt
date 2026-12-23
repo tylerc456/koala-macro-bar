@@ -145,6 +145,9 @@ class InstructionsPadController(
             }
             PadRetryAction.READY_SYNC -> startReadySyncAndReloadFlow()
             PadRetryAction.LAYOUT_CLEANUP -> startLayoutCleanup(current.savedUploadState ?: InstructionsPadUploadState())
+            PadRetryAction.TEXT_INSTRUCTION -> current.savedTextInstruction?.let {
+                startTextInstruction(it, current.savedUploadState ?: InstructionsPadUploadState())
+            }
             PadRetryAction.RETRY_WAKE_PING -> {
                 val payload = current.savedWakePing
                 _state.value = InstructionsPadState.Working(
@@ -450,6 +453,36 @@ class InstructionsPadController(
      */
     fun startLayoutCleanup(
         retryState: InstructionsPadUploadState = InstructionsPadUploadState()
+    ) = startMetadataInstruction(
+        instructionType = InstructionsPadUploader.INSTRUCTION_TYPE_LAYOUT_CLEANUP,
+        instructionText = null,
+        preparingPhase = "Preparing layout cleanup…",
+        retryAction = PadRetryAction.LAYOUT_CLEANUP,
+        retryState = retryState
+    )
+
+    /** Long-press "Text instruction": typed instruction, same handoff as voice. */
+    fun startTextInstruction(
+        text: String,
+        retryState: InstructionsPadUploadState = InstructionsPadUploadState()
+    ) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        startMetadataInstruction(
+            instructionType = InstructionsPadUploader.INSTRUCTION_TYPE_TEXT,
+            instructionText = trimmed,
+            preparingPhase = "Preparing text instruction…",
+            retryAction = PadRetryAction.TEXT_INSTRUCTION,
+            retryState = retryState
+        )
+    }
+
+    private fun startMetadataInstruction(
+        instructionType: String,
+        instructionText: String?,
+        preparingPhase: String,
+        retryAction: PadRetryAction,
+        retryState: InstructionsPadUploadState
     ) {
         val current = _state.value
         if (current !is InstructionsPadState.Idle && current !is InstructionsPadState.Error) return
@@ -462,71 +495,72 @@ class InstructionsPadController(
             return
         }
         cancelAllJobs()
-        _state.value = InstructionsPadState.Uploading(
-            phase = "Preparing layout cleanup…",
-            durationMs = 0L
-        )
+        _state.value = InstructionsPadState.Uploading(phase = preparingPhase, durationMs = 0L)
         activeJob = scope.launch {
             try {
-                // Baseline before upload so READY only fires on Mark's cleaned publish.
                 val baselineFiles = withContext(ioDispatcher) {
                     runCatching { listDriveSongs() }.getOrNull()?.getOrNull()
                 }
                 workingBaseline = baselineFiles?.let { DriveReadyDetector.snapshot(it) }
                 val outcome = withContext(ioDispatcher) {
-                    uploader.uploadLayoutCleanup(
-                        initialState = retryState,
-                        onPhase = { phase ->
-                            scope.launch {
-                                if (_state.value is InstructionsPadState.Uploading) {
-                                    _state.value = InstructionsPadState.Uploading(phase, 0L)
-                                }
+                    val onPhase: (String) -> Unit = { phase ->
+                        scope.launch {
+                            if (_state.value is InstructionsPadState.Uploading) {
+                                _state.value = InstructionsPadState.Uploading(phase, 0L)
                             }
                         }
-                    )
+                    }
+                    if (instructionText != null) {
+                        uploader.uploadTextInstruction(instructionText, retryState, onPhase)
+                    } else {
+                        uploader.uploadLayoutCleanup(retryState, onPhase)
+                    }
                 }
                 if (_state.value !is InstructionsPadState.Uploading) return@launch
                 when (outcome) {
                     is LayoutCleanupUploadOutcome.Success -> {
                         val result = outcome.result
                         onStatusLog(
-                            "Pad layout cleanup sent for ${result.handoffSongName} -> inbox/${result.metadataFileName}"
+                            "Pad $instructionType sent for ${result.handoffSongName} -> inbox/${result.metadataFileName}"
                         )
                         workingSessionId = null
+                        workingRelayBundleId = result.relayBundleId
                         lastReadyCheckMs = nowMs()
                         enterWorkingState(null)
-                        if (wakePingSender != null) {
+                        if (wakePingSender != null && result.relayBundleId == null) {
                             launchWakePingFireAndForget(
                                 EmailWakePingPayload(
                                     driveFileId = result.metadataFileId,
                                     driveFileName = result.metadataFileName,
                                     timestampIso = result.uploadedAtIso,
                                     songName = result.handoffSongName.ifBlank { "unknown" },
-                                    instructionType = InstructionsPadUploader.INSTRUCTION_TYPE_LAYOUT_CLEANUP
+                                    instructionType = instructionType
                                 )
                             )
                         }
                     }
                     is LayoutCleanupUploadOutcome.Failure -> {
-                        onStatusLog("Pad layout cleanup upload failed: ${outcome.message}")
+                        onStatusLog("Pad $instructionType upload failed: ${outcome.message}")
                         _state.value = InstructionsPadState.Error(
                             message = outcome.message,
                             kind = if (outcome.isAuthError) PadErrorKind.DRIVE_SETUP else PadErrorKind.UPLOAD_FAILED,
-                            retryAction = PadRetryAction.LAYOUT_CLEANUP,
-                            savedUploadState = outcome.retryState
+                            retryAction = retryAction,
+                            savedUploadState = outcome.retryState,
+                            savedTextInstruction = instructionText
                         )
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                val msg = "Layout cleanup failed at upload: ${t.message ?: t.javaClass.simpleName}"
+                val msg = "$instructionType failed at upload: ${t.message ?: t.javaClass.simpleName}"
                 onStatusLog(msg)
                 _state.value = InstructionsPadState.Error(
                     message = msg,
                     kind = PadErrorKind.UPLOAD_FAILED,
-                    retryAction = PadRetryAction.LAYOUT_CLEANUP,
-                    savedUploadState = retryState
+                    retryAction = retryAction,
+                    savedUploadState = retryState,
+                    savedTextInstruction = instructionText
                 )
             }
         }

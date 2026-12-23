@@ -28,6 +28,7 @@ class InstructionsPadMenuController(
     private val onAskVoice: () -> Unit,
     private val onExplore: () -> Unit,
     private val onLayoutCleanup: () -> Unit = {},
+    private val onTextInstruction: () -> Unit = {},
     private val onStop: () -> Unit,
     private val onToggleAutoReload: () -> Unit,
     private val onToggleTransparency: () -> Unit,
@@ -75,6 +76,11 @@ class InstructionsPadMenuController(
         exploreBtn.setOnClickListener {
             dismiss()
             onExplore()
+        }
+
+        view.findViewById<Button>(R.id.btnPadMenuTextInstruction).setOnClickListener {
+            dismiss()
+            onTextInstruction()
         }
 
         val cleanupBtn = view.findViewById<Button>(R.id.btnPadMenuLayoutCleanup)

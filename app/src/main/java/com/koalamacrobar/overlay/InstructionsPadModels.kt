@@ -126,6 +126,7 @@ enum class PadRetryAction {
     START_RECORDING,
     UPLOAD_RECORDING,
     LAYOUT_CLEANUP,
+    TEXT_INSTRUCTION,
     READY_SYNC,
     RETRY_WAKE_PING,
     OPEN_MIC_PERMISSION,
@@ -157,7 +158,9 @@ data class LayoutCleanupUploadResult(
     val metadataFileId: String,
     val handoffSongName: String,
     val handoffSongFileName: String,
-    val uploadedAtIso: String
+    val uploadedAtIso: String,
+    /** Non-null when the bundle went through the Cloudflare relay instead of Drive. */
+    val relayBundleId: String? = null
 )
 
 sealed interface LayoutCleanupUploadOutcome {
@@ -266,6 +269,7 @@ sealed interface InstructionsPadState {
         val savedRecording: VoiceAskRecording? = null,
         val savedUploadState: InstructionsPadUploadState? = null,
         val savedWakePing: EmailWakePingPayload? = null,
+        val savedTextInstruction: String? = null,
         val uploadStillCounts: Boolean = false
     ) : InstructionsPadState
 }

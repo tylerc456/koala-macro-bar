@@ -125,6 +125,7 @@ class FloatingOverlayService : Service() {
 
     private var instructionsPadController: InstructionsPadController? = null
     private var padMenuController: InstructionsPadMenuController? = null
+    private var textInstructionController: TextInstructionOverlayController? = null
     private var padErrorController: InstructionsPadErrorController? = null
 
     private var isMicForegroundActive: Boolean = false
@@ -238,6 +239,8 @@ class FloatingOverlayService : Service() {
         instructionsPadController = null
         padMenuController?.dismiss()
         padMenuController = null
+        textInstructionController?.dismiss()
+        textInstructionController = null
         padErrorController?.dismissPopup()
         padErrorController = null
         calibrationController?.dismiss()
@@ -567,6 +570,15 @@ class FloatingOverlayService : Service() {
         return controller
     }
 
+    private fun showTextInstructionDialog() {
+        val controller = textInstructionController ?: TextInstructionOverlayController(
+            context = this,
+            windowManager = windowManager,
+            onSubmit = { text -> ensureInstructionsPadController().startTextInstruction(text) }
+        ).also { textInstructionController = it }
+        controller.show()
+    }
+
     @SuppressLint("InflateParams", "ClickableViewAccessibility")
     private fun attachFloatingPad() {
         val inflater = LayoutInflater.from(this)
@@ -594,6 +606,7 @@ class FloatingOverlayService : Service() {
             onAskVoice = { handleAskButtonClick() },
             onExplore = { handleExploreToggleFromMenu() },
             onLayoutCleanup = { ensureInstructionsPadController().startLayoutCleanup() },
+            onTextInstruction = { showTextInstructionDialog() },
             onStop = { handleGlobalStop() },
             onToggleAutoReload = { toggleAutoReloadSetting() },
             onToggleTransparency = { toggleIdleTransparencySetting() },
@@ -1744,6 +1757,8 @@ class FloatingOverlayService : Service() {
         ExploreForegroundService.stop(this)
         padMenuController?.dismiss()
         padMenuController = null
+        textInstructionController?.dismiss()
+        textInstructionController = null
         padErrorController?.dismissPopup()
         padErrorController = null
         calibrationController?.dismiss()
