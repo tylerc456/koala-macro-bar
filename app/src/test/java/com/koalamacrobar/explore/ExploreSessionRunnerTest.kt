@@ -695,6 +695,63 @@ class ExploreSessionRunnerTest {
         assertFalse(uploadedLog.has("instruction"))
     }
 
+    @Test
+    fun preparedSessionReusesFolderSkipsStepOneUploadAndPollsForAction() = runTest {
+        var fakeClockMs = 1_700_000_000_000L
+        var captureCount = 0
+        val fakeDevice = FakeExploreDevice(
+            width = 1000,
+            height = 2000,
+            onCapture = { captureCount++ }
+        )
+        val fakeDrive = FakeExploreDrive(
+            scriptedActions = mapOf(
+                "step-001-action.json" to """{"action":"tap","x":0.5,"y":0.5,"element":"pad_1","delay_after_ms":200}""",
+                "step-002-action.json" to """{"action":"done","reason":"handled voice ask"}"""
+            )
+        )
+        val logStore = ExploreLogStore(tempFolder.newFolder("logs_prepared"))
+        val runner = ExploreSessionRunner(
+            device = fakeDevice,
+            drive = fakeDrive,
+            logStore = logStore,
+            tempDir = tempFolder.newFolder("cache_prepared"),
+            nowMs = { fakeClockMs },
+            sleepFn = { ms -> fakeClockMs += ms }
+        )
+
+        val result = runner.run(
+            config = ExploreRunConfig(
+                bridgeFolderId = "",
+                preparedSession = PreparedExploreSession(
+                    sessionFolder = DriveFolder(id = "pre_session_id", name = "2026-12-22-2155"),
+                    initialStepAlreadyUploaded = true,
+                    initialScreenWidth = 1000,
+                    initialScreenHeight = 2000,
+                    initialLastAction = "voice-ask"
+                )
+            ),
+            onState = {}
+        )
+
+        assertFalse(result.isError)
+        assertTrue(result.logUploaded)
+        assertEquals("2026-12-22-2155", result.sessionId)
+        assertEquals(2, result.totalSteps)
+        assertEquals(1, result.totalExecutedActions)
+        // Step 1 screenshot was skipped (reused pre-uploaded step-001); only step 2 captured.
+        assertEquals(1, captureCount)
+        assertEquals(listOf("tap(499.5,999.5)"), fakeDevice.executedActions)
+        assertEquals(
+            listOf("step-002.jpg", "step-002.json", "explore-log.json"),
+            fakeDrive.uploadOrder
+        )
+        assertEquals(
+            "tap pad_1",
+            JSONObject(fakeDrive.uploadedTexts["step-002.json"]!!).getString("last_action")
+        )
+    }
+
     private class FakeExploreDevice(
         private val width: Int,
         private val height: Int,

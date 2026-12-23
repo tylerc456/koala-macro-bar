@@ -1,5 +1,6 @@
 package com.koalamacrobar.overlay
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -8,6 +9,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
 import android.os.IBinder
@@ -25,27 +27,42 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.koalamacrobar.BuildConfig
 import com.koalamacrobar.MainActivity
 import com.koalamacrobar.R
 import com.koalamacrobar.data.MacroConfig
 import com.koalamacrobar.data.MacroDefinition
 import com.koalamacrobar.data.MacroRepository
+import com.koalamacrobar.explore.AndroidVoiceRecorder
 import com.koalamacrobar.explore.DriveAuthManager
+import com.koalamacrobar.explore.DriveRetryPolicy
 import com.koalamacrobar.explore.ExploreForegroundService
 import com.koalamacrobar.explore.ExplorePreferences
 import com.koalamacrobar.explore.ExploreSessionManager
 import com.koalamacrobar.explore.ExploreState
+import com.koalamacrobar.explore.GoogleDriveBridgeClient
+import com.koalamacrobar.explore.VoiceAskCoordinator
+import com.koalamacrobar.explore.VoiceAskPanelState
+import com.koalamacrobar.explore.VoiceAskUploader
 import com.koalamacrobar.service.MacroExecutionBridge
 import com.koalamacrobar.service.MacroRunState
+import com.koalamacrobar.update.UpdateReleaseParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -74,7 +91,12 @@ class FloatingOverlayService : Service() {
     private var layoutParams: WindowManager.LayoutParams? = null
 
     private var isMinimized: Boolean = false
+    private var isMicForegroundActive: Boolean = false
+    private var isDestroying: Boolean = false
     private var calibrationController: CalibrationOverlayController? = null
+    private var voiceAskOverlayController: VoiceAskOverlayController? = null
+    private var voiceAskCoordinator: VoiceAskCoordinator? = null
+    private var voiceAskStateJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -104,7 +126,7 @@ class FloatingOverlayService : Service() {
             return START_NOT_STICKY
         }
 
-        startAsForeground()
+        startAsForeground(includeMicrophone = isMicForegroundActive)
         _isRunning.value = true
 
         if (rootView == null) {
@@ -119,6 +141,13 @@ class FloatingOverlayService : Service() {
                 applyOptionalButtonVisibility(pillPrefs.currentVisibility())
                 renderMacroButtons(repository.currentConfig, MacroExecutionBridge.runState.value)
             }
+            ACTION_START_VOICE_ASK -> {
+                ensureVoiceAskCoordinator().openAndStartRecording()
+            }
+            ACTION_VOICE_ASK_MIC_DENIED -> {
+                val permanentlyDenied = intent?.getBooleanExtra(EXTRA_PERMANENTLY_DENIED, false) ?: false
+                ensureVoiceAskCoordinator().notifyMicPermissionDenied(permanentlyDenied)
+            }
         }
 
         return START_STICKY
@@ -127,6 +156,8 @@ class FloatingOverlayService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        isDestroying = true
+        teardownVoiceAsk()
         calibrationController?.dismiss()
         calibrationController = null
         removeOverlayView()
@@ -135,7 +166,7 @@ class FloatingOverlayService : Service() {
         super.onDestroy()
     }
 
-    private fun startAsForeground() {
+    private fun startAsForeground(includeMicrophone: Boolean = false): Result<Unit> {
         val openAppIntent = PendingIntent.getActivity(
             this,
             0,
@@ -150,10 +181,16 @@ class FloatingOverlayService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
+        val contentText = if (includeMicrophone) {
+            getString(R.string.overlay_notification_recording_text)
+        } else {
+            getString(R.string.overlay_notification_text)
+        }
+
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_koala_pill)
             .setContentTitle(getString(R.string.app_name))
-            .setContentText(getString(R.string.overlay_notification_text))
+            .setContentText(contentText)
             .setOngoing(true)
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -161,12 +198,37 @@ class FloatingOverlayService : Service() {
             .addAction(0, getString(R.string.action_close_bar), stopIntent)
             .build()
 
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            notification,
+        val serviceType = if (includeMicrophone) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        } else {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-        )
+        }
+
+        return try {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                notification,
+                serviceType
+            )
+            isMicForegroundActive = includeMicrophone
+            Result.success(Unit)
+        } catch (e: SecurityException) {
+            Result.failure(
+                SecurityException(
+                    "Android blocked microphone foreground service (${e.message ?: "check Microphone permission or Android background mic restriction"}).",
+                    e
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(
+                IllegalStateException(
+                    "Could not activate microphone foreground service: ${e.message ?: e.javaClass.simpleName}",
+                    e
+                )
+            )
+        }
     }
 
     @SuppressLint("InflateParams", "ClickableViewAccessibility")
@@ -226,6 +288,7 @@ class FloatingOverlayService : Service() {
         }
 
         stopButton?.setOnClickListener {
+            voiceAskCoordinator?.cancel()
             MacroExecutionBridge.stopMacro()
             ExploreForegroundService.stop(this)
         }
@@ -390,8 +453,127 @@ class FloatingOverlayService : Service() {
     }
 
     private fun handleAskButtonClick() {
-        if (!checkExplorePrerequisites()) return
-        ExploreForegroundService.startAsk(this)
+        if (explorePrefs.legacyAskOpensMuse) {
+            if (!checkExplorePrerequisites()) return
+            ExploreForegroundService.startAsk(this)
+            return
+        }
+        // New ASK-without-switching flow: record voice prompt right in the overlay while Koala
+        // remains foregrounded and visible.
+        ensureVoiceAskCoordinator().openAndStartRecording()
+    }
+
+    private fun ensureVoiceAskCoordinator(): VoiceAskCoordinator {
+        val existing = voiceAskCoordinator
+        if (existing != null) return existing
+
+        val overlay = VoiceAskOverlayController(
+            context = this,
+            windowManager = windowManager,
+            onStopAndSend = { voiceAskCoordinator?.stopAndSend() },
+            onRetry = { voiceAskCoordinator?.retry() },
+            onRequestMicPermission = { MainActivity.launchMicPermissionRequest(this) },
+            onOpenSetup = { openDashboard() },
+            onCancel = { voiceAskCoordinator?.cancel() }
+        )
+        voiceAskOverlayController = overlay
+
+        val appVersion = UpdateReleaseParser.formatInstalledVersion(
+            versionName = BuildConfig.VERSION_NAME,
+            buildNumber = BuildConfig.BUILD_NUMBER,
+            commitSha = BuildConfig.COMMIT_SHA
+        )
+        val voiceAskDriveClient = GoogleDriveBridgeClient(
+            tokenProvider = driveAuthManager,
+            retryPolicy = DriveRetryPolicy(
+                maxAttempts = 3,
+                initialBackoffMs = 1_000L,
+                maxBackoffMs = 3_000L,
+                jitterRatio = 0.1
+            ),
+            httpClient = GoogleDriveBridgeClient.defaultHttpClient().newBuilder()
+                .callTimeout(30, TimeUnit.SECONDS)
+                .build()
+        )
+        val uploader = VoiceAskUploader(
+            drive = voiceAskDriveClient,
+            screenshotCapture = { outputFile ->
+                if (MacroExecutionBridge.isConnected()) {
+                    MacroExecutionBridge.captureScreenshot(outputFile)
+                } else {
+                    Result.failure(IllegalStateException("Accessibility service is not connected."))
+                }
+            },
+            tempDir = File(cacheDir, "voice_ask_screenshots"),
+            appVersion = appVersion
+        )
+
+        val coordinator = VoiceAskCoordinator(
+            scope = serviceScope,
+            recorder = AndroidVoiceRecorder(this),
+            uploader = uploader,
+            storageDir = File(filesDir, "voice_ask"),
+            hasMicPermission = {
+                ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+            },
+            isDriveConfigured = { driveAuthManager.isSignedInWithRequiredScopes() },
+            getBridgeFolderId = { explorePrefs.bridgeFolderId },
+            onAcquireMicForeground = { startAsForeground(includeMicrophone = true) },
+            onReleaseMicForeground = {
+                if (isMicForegroundActive && !isDestroying) {
+                    startAsForeground(includeMicrophone = false)
+                }
+            },
+            onBeforeScreenshot = {
+                withContext(Dispatchers.Main.immediate) {
+                    voiceAskOverlayController?.setTemporarilyHidden(true)
+                    // Give WindowManager a frame to composite without the recording panel.
+                    delay(80L)
+                }
+            },
+            onAfterScreenshot = {
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    voiceAskOverlayController?.setTemporarilyHidden(false)
+                }
+            },
+            onUploadConfirmed = { result ->
+                if (MacroExecutionBridge.isConnected()) {
+                    ExploreForegroundService.startPreparedSession(
+                        context = this,
+                        sessionFolder = result.sessionFolder,
+                        initialStepAlreadyUploaded = result.screenshotUploaded,
+                        screenWidth = result.screenWidth,
+                        screenHeight = result.screenHeight
+                    )
+                }
+            },
+            onStatusLog = { summary ->
+                explorePrefs.lastVoiceAskSummary = summary
+            }
+        )
+        voiceAskCoordinator = coordinator
+
+        voiceAskStateJob?.cancel()
+        voiceAskStateJob = serviceScope.launch {
+            coordinator.state.collectLatest { panelState ->
+                voiceAskOverlayController?.render(panelState)
+                renderStatusControls(
+                    MacroExecutionBridge.runState.value,
+                    ExploreSessionManager.state.value
+                )
+            }
+        }
+        return coordinator
+    }
+
+    private fun teardownVoiceAsk() {
+        voiceAskStateJob?.cancel()
+        voiceAskStateJob = null
+        voiceAskCoordinator?.destroy()
+        voiceAskCoordinator = null
+        voiceAskOverlayController?.dismiss()
+        voiceAskOverlayController = null
     }
 
     private fun handleExploreButtonClick() {
@@ -442,9 +624,10 @@ class FloatingOverlayService : Service() {
         val ask = askButton
 
         val askLaunching = ExploreSessionManager.isAskLaunching.value
+        val voiceAskActive = voiceAskCoordinator?.isActive == true
         val exploring = exploreState is ExploreState.Running
         ask?.setBackgroundResource(
-            if (askLaunching) R.drawable.bg_ask_btn_running else R.drawable.bg_ask_btn
+            if (askLaunching || voiceAskActive) R.drawable.bg_ask_btn_running else R.drawable.bg_ask_btn
         )
         explore?.setBackgroundResource(
             if (exploring && !askLaunching) R.drawable.bg_explore_btn_running else R.drawable.bg_explore_btn
@@ -522,6 +705,7 @@ class FloatingOverlayService : Service() {
 
     private fun openCalibrationMode() {
         if (calibrationController?.isShowing == true) return
+        voiceAskCoordinator?.cancel()
         MacroExecutionBridge.stopMacro()
         ExploreForegroundService.stop(this)
         rootView?.visibility = View.GONE
@@ -599,6 +783,8 @@ class FloatingOverlayService : Service() {
     }
 
     private fun stopEverythingAndSelf() {
+        isDestroying = true
+        teardownVoiceAsk()
         MacroExecutionBridge.stopMacro()
         ExploreForegroundService.stop(this)
         calibrationController?.dismiss()
@@ -627,6 +813,9 @@ class FloatingOverlayService : Service() {
         const val ACTION_STOP = "com.koalamacrobar.action.STOP"
         const val ACTION_START_CALIBRATION = "com.koalamacrobar.action.START_CALIBRATION"
         const val ACTION_RELOAD_MACROS = "com.koalamacrobar.action.RELOAD_MACROS"
+        const val ACTION_START_VOICE_ASK = "com.koalamacrobar.action.START_VOICE_ASK"
+        const val ACTION_VOICE_ASK_MIC_DENIED = "com.koalamacrobar.action.VOICE_ASK_MIC_DENIED"
+        private const val EXTRA_PERMANENTLY_DENIED = "extra_permanently_denied"
 
         private const val CHANNEL_ID = "koala_macro_bar_overlay"
         private const val NOTIFICATION_ID = 1042
@@ -656,6 +845,25 @@ class FloatingOverlayService : Service() {
             if (_isRunning.value) {
                 val intent = Intent(context, FloatingOverlayService::class.java)
                     .setAction(ACTION_RELOAD_MACROS)
+                context.startService(intent)
+            }
+        }
+
+        fun startVoiceAsk(context: Context) {
+            val intent = Intent(context, FloatingOverlayService::class.java)
+                .setAction(ACTION_START_VOICE_ASK)
+            if (_isRunning.value) {
+                context.startService(intent)
+            } else {
+                context.startForegroundService(intent)
+            }
+        }
+
+        fun notifyVoiceAskMicDenied(context: Context, permanentlyDenied: Boolean) {
+            if (_isRunning.value) {
+                val intent = Intent(context, FloatingOverlayService::class.java)
+                    .setAction(ACTION_VOICE_ASK_MIC_DENIED)
+                    .putExtra(EXTRA_PERMANENTLY_DENIED, permanentlyDenied)
                 context.startService(intent)
             }
         }
