@@ -525,12 +525,15 @@ class MainActivity : AppCompatActivity() {
 
         lockPadToKoalaCheckBox.setOnCheckedChangeListener { _, isChecked ->
             com.koalamacrobar.overlay.InstructionsPadPreferences(this).lockPadToKoala = isChecked
-            Toast.makeText(
-                this,
-                if (isChecked) "Pad locked to Koala (hidden in other apps)."
-                else "Pad visible in all apps.",
-                Toast.LENGTH_SHORT
-            ).show()
+            FloatingOverlayService.refreshPadVisibility(this)
+            if (!suppressExploreCheckboxToasts) {
+                Toast.makeText(
+                    this,
+                    if (isChecked) "Pad locked to Koala (hidden in other apps)."
+                    else "Pad visible in all apps.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
         }
 
         exploreApprovalCheckBox.setOnCheckedChangeListener { _, isChecked ->
@@ -610,6 +613,8 @@ class MainActivity : AppCompatActivity() {
         suppressExploreCheckboxToasts = true
         koalaAutoReloadCheckBox.isChecked = koalaSyncPrefs.autoReloadAfterSync
         showExploreBannerForPadCheckBox.isChecked = explorePrefs.showExploreBannerForPadSessions
+        lockPadToKoalaCheckBox.isChecked =
+            com.koalamacrobar.overlay.InstructionsPadPreferences(this).lockPadToKoala
         emailWakePingEnabledCheckBox.isChecked = explorePrefs.emailWakePingEnabled
         if (!wakePingEmailEditText.hasFocus()) {
             wakePingEmailEditText.setText(explorePrefs.wakePingRecipientEmail)

@@ -108,7 +108,8 @@ class DriveAuthManager(
      * mints a fresh one, so dashboard "Authorize" actually re-checks consent.
      */
     suspend fun forceRefreshGmailSendToken(): String {
-        runCatching { invalidateGmailToken(getGmailSendAccessToken()) }
+        val existing = getGmailSendAccessToken()
+        invalidateGmailToken(existing)
         return getGmailSendAccessToken()
     }
 

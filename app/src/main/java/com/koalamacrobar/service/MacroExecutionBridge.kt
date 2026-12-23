@@ -55,6 +55,7 @@ object MacroExecutionBridge {
             serviceRef = null
             _serviceConnected.value = false
             _runState.value = MacroRunState.Idle
+            _foregroundPackage.value = null
         }
     }
 

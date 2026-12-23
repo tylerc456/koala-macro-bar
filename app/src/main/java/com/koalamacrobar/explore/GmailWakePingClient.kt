@@ -66,10 +66,13 @@ enum class GmailErrorReason {
 
     companion object {
         fun parse(statusCode: Int, body: String): GmailErrorReason {
+            if (statusCode == 401) return UNAUTHORIZED
+            if (statusCode == 429) return RATE_LIMITED
+            if (statusCode != 403) return OTHER
             val lower = body.lowercase(Locale.US)
             return when {
-                statusCode == 401 -> UNAUTHORIZED
-                lower.contains("access_not_configured") || lower.contains("service_disabled") ||
+                lower.contains("access_not_configured") || lower.contains("accessnotconfigured") ||
+                    lower.contains("service_disabled") ||
                     lower.contains("has not been used") || lower.contains("api has not been enabled") ->
                     API_NOT_ENABLED
                 lower.contains("insufficient") || lower.contains("access_token_scope_insufficient") ||
@@ -90,11 +93,15 @@ class GmailHttpException(
         get() {
             if (statusCode == 401) return true
             if (statusCode == 403) {
+                val parsed = reason
+                if (parsed == GmailErrorReason.RATE_LIMITED || parsed == GmailErrorReason.API_NOT_ENABLED) {
+                    return false
+                }
+                if (parsed == GmailErrorReason.INSUFFICIENT_SCOPE) return true
                 val lower = responseBody.lowercase(Locale.US)
                 return lower.contains("insufficient") ||
                     lower.contains("scope") ||
                     lower.contains("permission") ||
-                    lower.contains("access_not_configured") ||
                     lower.contains("forbidden")
             }
             return false
@@ -315,7 +322,8 @@ class GoogleGmailWakePingClient(
         // 401, or 403 insufficient-scope from a token cached before gmail.send consent
         // was granted: drop the cached token and retry once with a freshly minted one.
         if (error is GmailHttpException &&
-            (error.statusCode == 401 || error.reason == GmailErrorReason.INSUFFICIENT_SCOPE)
+            (error.statusCode == 401 ||
+                (error.statusCode == 403 && error.reason == GmailErrorReason.INSUFFICIENT_SCOPE))
         ) {
             tokenProvider.invalidateGmailToken(token)
             val refreshed = tokenProvider.getGmailSendAccessToken()
