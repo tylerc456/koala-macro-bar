@@ -49,3 +49,6 @@ bpm, beatsPerBar, currSequenceId, quantizeDivision, metronome, sequences[].noteS
 3. Knob click = numeric entry on desktop; on phone likely drag — don't assume.
 4. TIMESTRETCH modal tap target is top bar, but synthetic taps unreliable; prefer generating stretch as data.
 5. Keyboard mode: SEQUENCE>keyboard icon>choose pad; scale selector bottom.
+
+## Stretch picker follow-up Dec 22, 2026 (Tyler tip)
+Tyler: waveform editor open, hit STRETCH, little red section at top of selected part opens algorithm selector. In VM desktop that strip is the purple "1 BAR" bar above waveform (y~110 in 640x1136, over selected region; trimming selection shrinks bar to selection). Retested StretchEnum3: click/hold 2s/drag/double-click/various press durations across bar, STRETCH toggle off/on, trimmed selection then bar click — picker still would not open on desktop synthetic clicks, while QUALITY dropdown and chevron menu open fine. Full waveform editor (chevron>EDIT) selection strip click only deselects. Conclusion: desktop build/touch handling blocks this picker; phone tap on red strip is the verification route. Enum verdict unchanged: 3=BEATS strong inference, not visually confirmed in VM.
