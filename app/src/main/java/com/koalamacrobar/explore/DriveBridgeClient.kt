@@ -261,6 +261,55 @@ class GoogleDriveBridgeClient(
         }
     }
 
+    /**
+     * Lists non-folder, non-trashed files directly inside [folderId], with the metadata Koala
+     * Sync needs for change detection. Follows `nextPageToken` up to [maxPages] pages.
+     * Files created by other clients (e.g. Mark's VM) are only visible with `drive.readonly`.
+     */
+    suspend fun listChildFiles(folderId: String, maxPages: Int = 20): List<DriveFileMetadata> {
+        val query = "'${escapeDriveQueryLiteral(folderId)}' in parents and " +
+            "mimeType != '$FOLDER_MIME_TYPE' and trashed = false"
+        val out = mutableListOf<DriveFileMetadata>()
+        var pageToken: String? = null
+        var pages = 0
+        do {
+            val builder = FILES_BASE_URL.toHttpUrl().newBuilder()
+                .addQueryParameter("q", query)
+                .addQueryParameter("fields", "nextPageToken,files(id,name,mimeType,size,md5Checksum,modifiedTime)")
+                .addQueryParameter("orderBy", "name")
+                .addQueryParameter("pageSize", "200")
+            if (pageToken != null) builder.addQueryParameter("pageToken", pageToken)
+            val url = builder.build()
+
+            val responseText = executeWithRetry("listChildFiles") { token ->
+                Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $token")
+                    .get()
+                    .build()
+            }
+            val (files, next) = parseFileListPage(responseText)
+            out += files
+            pageToken = next
+            pages++
+        } while (pageToken != null && pages < maxPages)
+        return out
+    }
+
+    /** Streams a binary file's content into [dest]; returns the number of bytes written. */
+    suspend fun downloadToFile(fileId: String, dest: File): Long {
+        val url = "$FILES_BASE_URL/$fileId".toHttpUrl().newBuilder()
+            .addQueryParameter("alt", "media")
+            .build()
+        return executeDownloadWithRetry("downloadToFile($fileId)", dest) { token ->
+            Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .get()
+                .build()
+        }
+    }
+
     private suspend fun findFolderByName(name: String, parentId: String?): DriveFolder? {
         val escapedName = escapeDriveQueryLiteral(name)
         val parentClause = if (parentId != null) {
@@ -401,6 +450,82 @@ class GoogleDriveBridgeClient(
             }
         }
 
+    /**
+     * Binary counterpart of [executeWithRetry] used by [downloadToFile]: same retry policy and
+     * one-shot token refresh on HTTP 401, but streams the response body to [dest] instead of
+     * buffering it as a String. Kept separate so the existing Explore text path is unchanged.
+     */
+    private suspend fun executeDownloadWithRetry(
+        operationName: String,
+        dest: File,
+        requestFactory: (token: String) -> Request
+    ): Long {
+        var lastError: Throwable? = null
+        for (attempt in 1..retryPolicy.maxAttempts) {
+            try {
+                val token = tokenProvider.getAccessToken()
+                val first = executeSingleDownload(requestFactory(token), dest)
+                if (first.isSuccess) return first.getOrThrow()
+                val error = first.exceptionOrNull()
+                if (error is DriveHttpException && error.statusCode == 401) {
+                    tokenProvider.invalidateToken(token)
+                    val refreshed = tokenProvider.getAccessToken()
+                    return executeSingleDownload(requestFactory(refreshed), dest).getOrThrow()
+                }
+                throw error ?: IOException("Unknown Drive download failure")
+            } catch (e: DriveAuthException) {
+                throw e
+            } catch (e: DriveHttpException) {
+                lastError = e
+                if (!e.isRetryable || attempt >= retryPolicy.maxAttempts) throw e
+                sleepFn(retryPolicy.computeDelayMs(attempt, e.retryAfterSeconds))
+            } catch (e: IOException) {
+                lastError = e
+                if (attempt >= retryPolicy.maxAttempts) {
+                    throw IOException("Drive $operationName failed after $attempt attempts: ${e.message}", e)
+                }
+                sleepFn(retryPolicy.computeDelayMs(attempt))
+            }
+        }
+        throw lastError ?: IOException("Drive $operationName failed")
+    }
+
+    private suspend fun executeSingleDownload(request: Request, dest: File): Result<Long> =
+        withContext(Dispatchers.IO) {
+            try {
+                httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        val bodyText = response.body?.string().orEmpty()
+                        val retryAfter = response.header("Retry-After")?.toLongOrNull()
+                        return@withContext Result.failure(
+                            DriveHttpException(
+                                statusCode = response.code,
+                                responseBody = bodyText,
+                                retryAfterSeconds = retryAfter
+                            )
+                        )
+                    }
+                    val body = response.body ?: return@withContext Result.failure(IOException("Empty response body"))
+                    dest.parentFile?.mkdirs()
+                    var total = 0L
+                    body.byteStream().use { input ->
+                        dest.outputStream().use { output ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                output.write(buf, 0, n)
+                                total += n
+                            }
+                        }
+                    }
+                    Result.success(total)
+                }
+            } catch (e: IOException) {
+                Result.failure(e)
+            }
+        }
+
     companion object {
         const val FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
         const val FILES_BASE_URL = "https://www.googleapis.com/drive/v3/files"
@@ -412,6 +537,27 @@ class GoogleDriveBridgeClient(
         fun escapeDriveQueryLiteral(value: String): String =
             value.replace("\\", "\\\\").replace("'", "\\'")
 
+        /** Parses one `files.list` page into file metadata and the next page token (if any). */
+        fun parseFileListPage(json: String): Pair<List<DriveFileMetadata>, String?> {
+            val root = JSONObject(json)
+            val arr = root.optJSONArray("files") ?: JSONArray()
+            val files = ArrayList<DriveFileMetadata>(arr.length())
+            for (i in 0 until arr.length()) {
+                val item = arr.getJSONObject(i)
+                files += DriveFileMetadata(
+                    id = item.getString("id"),
+                    name = item.optString("name", ""),
+                    mimeType = item.optString("mimeType", "").ifEmpty { null },
+                    // Drive returns int64 fields such as `size` as JSON strings.
+                    size = item.optString("size", "").toLongOrNull(),
+                    md5Checksum = item.optString("md5Checksum", "").ifEmpty { null },
+                    modifiedTime = item.optString("modifiedTime", "").ifEmpty { null }
+                )
+            }
+            val next = root.optString("nextPageToken", "").ifEmpty { null }
+            return files to next
+        }
+
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
@@ -420,3 +566,13 @@ class GoogleDriveBridgeClient(
             .build()
     }
 }
+
+/** File metadata returned by [GoogleDriveBridgeClient.listChildFiles]. */
+data class DriveFileMetadata(
+    val id: String,
+    val name: String,
+    val mimeType: String?,
+    val size: Long?,
+    val md5Checksum: String?,
+    val modifiedTime: String?
+)
