@@ -137,7 +137,10 @@ data class InstructionsPadUploadState(
     val inboxBaseName: String? = null,
     val inboxAudioFileName: String? = null,
     val inboxAudioUploaded: Boolean = false,
-    val inboxMetadataUploaded: Boolean = false
+    val inboxMetadataUploaded: Boolean = false,
+    val handoffSongName: String? = null,
+    val handoffSongFileName: String? = null,
+    val handoffSongUploaded: Boolean = false
 )
 
 data class InstructionsPadUploadResult(

@@ -58,6 +58,7 @@ class KoalaSongSyncer(
     private val deviceName: String = "Android",
     private val appVersion: String? = null,
     private val uploadTimeoutMs: Long = KoalaSyncConstants.UPLOAD_TIMEOUT_MS,
+    private val handoffStore: CurrentSongHandoffStore? = null,
     private val log: (String) -> Unit = {}
 ) {
 
@@ -136,8 +137,17 @@ class KoalaSongSyncer(
         // Phase 5: Plan & execute per Drive file.
         val plan = KoalaSyncPlanner.plan(driveFiles, local, store.records(folderKey))
         val knownLocalNamesLower = local.map { it.name.lowercase(Locale.US) }.toMutableSet()
+        val handoff = handoffStore?.load()
         for (item in plan) {
-            val result = when (item) {
+            val handoffDrive = driveFiles
+                .filter { handoff != null && it.name.equals(handoff.record.songName, ignoreCase = true) }
+                .let { KoalaSyncPlanner.sortDriveDuplicatesNewestFirst(it).firstOrNull() }
+            val result = if (handoff != null && handoffDrive != null &&
+                item.name.equals(handoff.record.songName, ignoreCase = true) &&
+                item !is PlannedItem.Download
+            ) {
+                executeHandoffMerge(handoff, handoffDrive, local, knownLocalNamesLower)
+            } else when (item) {
                 is PlannedItem.NoAction -> SyncItemResult(item.name, item.outcome, item.detail)
                 is PlannedItem.Download -> executeDownload(
                     drive = item.drive,
@@ -364,6 +374,71 @@ class KoalaSongSyncer(
         } finally {
             cacheFile.delete()
             localSnapshotFile.delete()
+        }
+    }
+
+    /**
+     * Return leg of current-song handoff: three-way merge base (handoff copy) / yours
+     * (phone now) / mine (Mark's Drive return). Always timestamped backup of yours first;
+     * conflicts keep yours, mine preserved as -mark-alt song + in-song alternates.
+     */
+    private suspend fun executeHandoffMerge(
+        handoff: HandoffCapture,
+        drive: DriveSongFile,
+        local: List<FolderEntry>,
+        knownLocalNamesLower: MutableSet<String>
+    ): SyncItemResult {
+        val existing = local.firstOrNull {
+            it.name.equals(handoff.record.songName, ignoreCase = true) && !it.isDirectory
+        } ?: return SyncItemResult(drive.name, SyncOutcome.SKIPPED, "handoff song missing locally")
+        val expectedSize = drive.size
+            ?: return SyncItemResult(drive.name, SyncOutcome.SKIPPED, "Drive size unknown")
+        val notes = mutableListOf<String>()
+        cacheDir.mkdirs()
+        val safeId = drive.id.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        val mineFile = File(cacheDir, "handoff-mine-$safeId.tmp")
+        val yoursFile = File(cacheDir, "handoff-yours-$safeId.tmp")
+        val mergedFile = File(cacheDir, "handoff-merged-$safeId.tmp")
+        try {
+            downloadAndVerifyToCache(drive, mineFile, expectedSize, actionVerb = "Downloading Mark's return")
+            val (yoursSize, _) = copyLocalWithMd5(existing.documentId, yoursFile)
+            val backupName = buildBackupFileName(drive.name, clock(), knownLocalNamesLower, timeZone)
+            writeVerified(backupName, yoursFile, yoursSize, existing = null, local = local, notes = notes)
+            knownLocalNamesLower += backupName.lowercase(Locale.US)
+
+            val report = KoalaThreeWayMerge.merge(handoff.baseFile, yoursFile, mineFile, mergedFile)
+            var altName: String? = null
+            if (report.conflicts.isNotEmpty()) {
+                val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
+                    .apply { timeZone = this@KoalaSongSyncer.timeZone }.format(Date(clock()))
+                altName = drive.name.dropLast(KoalaSyncConstants.SONG_EXTENSION.length) +
+                    "-mark-alt-$stamp" + KoalaSyncConstants.SONG_EXTENSION
+                writeVerified(altName, mineFile, expectedSize, existing = null, local = local, notes = notes)
+                knownLocalNamesLower += altName.lowercase(Locale.US)
+            }
+            val mergedSize = mergedFile.length()
+            val finalDocId = writeVerified(drive.name, mergedFile, mergedSize, existing, local, notes)
+            recordCanonicalOwnership(drive, finalDocId, mergedFile, mergedSize)
+            handoffStore?.clear()
+            val detail = buildString {
+                append("three-way merge (backup: $backupName")
+                if (altName != null) append(", Mark alternate: $altName")
+                append("); applied Mark: ${report.appliedMine.size}, kept yours: ${report.keptYours.size}")
+                if (report.conflicts.isNotEmpty()) {
+                    append("; conflicts kept yours: ${report.conflicts.joinToString()}")
+                }
+                if (notes.isNotEmpty()) append("; " + notes.joinToString("; "))
+            }
+            log(detail)
+            return SyncItemResult(drive.name, SyncOutcome.REPLACED, detail, drive.modifiedTime, backupName)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (f: SyncFailure) {
+            return SyncItemResult(drive.name, SyncOutcome.FAILED, f.message.orEmpty())
+        } catch (t: Throwable) {
+            return SyncItemResult(drive.name, SyncOutcome.FAILED, describeThrowable(t))
+        } finally {
+            mineFile.delete(); yoursFile.delete(); mergedFile.delete()
         }
     }
 

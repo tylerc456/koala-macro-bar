@@ -17,6 +17,7 @@ import android.graphics.PixelFormat
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
+import android.net.Uri
 import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
@@ -26,6 +27,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.widget.ImageView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
@@ -57,7 +59,12 @@ import com.koalamacrobar.sync.DriveKoalaSongSource
 import com.koalamacrobar.sync.KoalaAutoReloadPlanner
 import com.koalamacrobar.sync.KoalaReloadResult
 import com.koalamacrobar.sync.KoalaSongReloadRunner
+import com.koalamacrobar.sync.CurrentSongDetector
+import com.koalamacrobar.sync.CurrentSongHandoffStore
+import com.koalamacrobar.sync.HandoffCapture
+import com.koalamacrobar.sync.HandoffRecord
 import com.koalamacrobar.sync.KoalaSyncConstants
+import com.koalamacrobar.sync.SafKoalaSongsFolder
 import com.koalamacrobar.sync.KoalaSyncManager
 import com.koalamacrobar.sync.KoalaSyncOutcomeEvent
 import com.koalamacrobar.sync.KoalaSyncPreferences
@@ -104,6 +111,7 @@ class FloatingOverlayService : Service() {
     private var padTopBadge: TextView? = null
     private var padWaveformView: KoalaPadWaveformView? = null
     private var padLabelView: TextView? = null
+    private var padLightbulbView: ImageView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var glowAnimator: ObjectAnimator? = null
     private var currentGlowMode: GlowMode = GlowMode.NONE
@@ -290,6 +298,44 @@ class FloatingOverlayService : Service() {
 
     // ---- Floating INSTRUCTIONS Pad setup ------------------------------------------------
 
+    /**
+     * Best-effort SAVE (tap SAVE if Koala's save dialog is showing), then capture the most
+     * recently modified song as the handoff base. Unsaved in-RAM edits Koala has not written
+     * to its songs folder cannot be captured; metadata names the song so Mark knows.
+     */
+    private suspend fun captureCurrentSongForHandoff(): HandoffCapture? {
+        runCatching {
+            if (MacroExecutionBridge.isConnected() && MacroExecutionBridge.isKoalaForeground()) {
+                val wm = getSystemService(WindowManager::class.java)
+                val bounds = wm.maximumWindowMetrics.bounds
+                val snapshot = MacroExecutionBridge.captureKoalaUiSnapshot(bounds.width(), bounds.height())
+                val saveNode = snapshot?.nodes?.firstOrNull {
+                    it.text?.trim().equals("SAVE", ignoreCase = true) ||
+                        it.contentDescription?.trim().equals("SAVE", ignoreCase = true)
+                }
+                if (saveNode != null && bounds.width() > 0 && bounds.height() > 0) {
+                    MacroExecutionBridge.dispatchTap(
+                        saveNode.bounds.centerX / bounds.width().toFloat(),
+                        saveNode.bounds.centerY / bounds.height().toFloat(),
+                        50L
+                    )
+                    delay(600L)
+                }
+            }
+        }
+        val grant = koalaSyncPrefs.loadGrant() ?: return null
+        val songsId = grant.songsDocumentId ?: return null
+        val folder = SafKoalaSongsFolder(this, Uri.parse(grant.treeUri), songsId)
+        val entry = CurrentSongDetector.detect(folder.listChildren()) ?: return null
+        val store = CurrentSongHandoffStore(File(cacheDir, "handoff"))
+        val tmp = File(cacheDir, "handoff-capture.tmp")
+        val (size, md5) = CurrentSongDetector.copyOut(folder, entry, tmp)
+        val record = HandoffRecord(entry.name, entry.documentId, System.currentTimeMillis(), md5, size)
+        store.save(record, tmp)
+        tmp.delete()
+        return store.load()
+    }
+
     private fun ensureInstructionsPadController(): InstructionsPadController {
         val existing = instructionsPadController
         if (existing != null) return existing
@@ -333,7 +379,8 @@ class FloatingOverlayService : Service() {
             inboxTarget = inboxTarget,
             tempDir = File(cacheDir, "pad_instructions_upload"),
             deviceName = buildDeviceLabel(),
-            appVersion = appVersion
+            appVersion = appVersion,
+            captureCurrentSong = { captureCurrentSongForHandoff() }
         )
         val songSource = DriveKoalaSongSource(
             driveClient = padDriveClient,
@@ -437,6 +484,7 @@ class FloatingOverlayService : Service() {
         padTopBadge = view.findViewById(R.id.tvPadTopBadge)
         padWaveformView = view.findViewById(R.id.padWaveformView)
         padLabelView = view.findViewById(R.id.tvPadLabel)
+        padLightbulbView = view.findViewById(R.id.ivPadLightbulb)
 
         syncStatusController = SyncStatusOverlayController(
             context = this,
@@ -694,10 +742,14 @@ class FloatingOverlayService : Service() {
 
         val exploring = ExploreSessionManager.state.value is ExploreState.Running
 
+        // Light bulb + IDEA label only when idle; other states keep text labels.
+        padLightbulbView?.visibility =
+            if (state is InstructionsPadState.Idle) View.VISIBLE else View.GONE
+
         when (state) {
             is InstructionsPadState.Idle -> {
                 container.setBackgroundResource(R.drawable.bg_pad_idle)
-                label.text = getString(R.string.pad_label_instructions)
+                label.text = getString(R.string.pad_label_idea)
                 label.setTextColor(0xFF1C1917.toInt())
                 topBadge.text = if (exploring) "EXP" else ""
                 topBadge.setTextColor(0xFF422006.toInt())
@@ -1043,7 +1095,7 @@ class FloatingOverlayService : Service() {
     }
 
     private fun describePadStateForMenu(state: InstructionsPadState): String = when (state) {
-        is InstructionsPadState.Idle -> "State: INSTRUCTIONS (Idle)"
+        is InstructionsPadState.Idle -> "State: IDEA (Idle)"
         is InstructionsPadState.SyncingBeforeRecord -> "State: Syncing before recording…"
         is InstructionsPadState.Recording ->
             "State: Recording (${VoiceAskJsonCodec.formatDuration(state.elapsedMs)})"
@@ -1494,6 +1546,7 @@ class FloatingOverlayService : Service() {
         padTopBadge = null
         padWaveformView = null
         padLabelView = null
+        padLightbulbView = null
         layoutParams = null
     }
 
