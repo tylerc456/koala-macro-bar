@@ -148,6 +148,16 @@ Dm9-G13-Cmaj9-Am9, notes exactly on bar lines. Export verified
 - Gotcha: Koala's IMPORT SONG button did not respond to Explore Mode
   taps on Dec 22, 2026, even though LOAD and other menu items did.
   Tyler tapping it himself worked. Cause unknown.
+- Retry the same day, after the Files wedge cleared: MarkVMLofi2.koala
+  (Rhodes chords + 909 kick/snare/hat, 72 BPM, 4 bars, generated as
+  data) went VM to Agent Bridge Drive to phone Downloads via the Drive
+  app (kebab > Download opens a browser download dialog; confirm
+  there). Files worked again. But IMPORT SONG still ignored Explore
+  accessibility taps, long-press, and short swipe-press, and `.koala`
+  has no Koala entry in Android Open-with (mime application/x-zip).
+  So the loop is automated up to the LOAD SONG screen; the final
+  IMPORT SONG tap needs Tyler's finger, unless Macro Bar gains a
+  different gesture type that this button accepts.
 
 ## Files on Mark's VM
 
@@ -156,3 +166,13 @@ Dm9-G13-Cmaj9-Am9, notes exactly on bar lines. Export verified
 - `~/workspace/koala-vm/libs/` - extracted GL/EGL libraries
 - `~/workspace/koala-vm/jack/` - extracted jackd
 - `~/workspace/koala-vm/MarkVMTest.koala` - round-trip proof song
+- `~/workspace/koala-vm/lofi2/MarkVMLofi2.koala` - chords + drums loop
+- Stretch fix (Tyler, Dec 22, 2026): pitching one sample chromatically changes its length; higher notes end early with audible clicks. Fix: STRETCH locks sample to beats/bars. MODERN and REPITCH cannot play chromatically; use RETRO/BEATS/CYCLIC. JSON: stretching=true, stretchLength=<beats> (8.0 = 2 bars observed), stretch=<algorithm enum, default 1; 2=RETRO confirmed Dec 22, 2026>.
+- Tyler idea Dec 22, 2026: download .koala directly into Koala songs folder in internal storage so it appears in LOAD list without IMPORT SONG. Untested; find path via Settings > Koala folder.
+- Koala folder test Dec 22, 2026: Settings > Koala folder > OPEN shows Koala/{songs,default,packs,presets,Download,...} via SAF. No Koala folder at internal storage root; Android/data appears empty in Files (scoped storage), Android/media has no Koala entry. Files Copy-to cannot reach Koala/songs. Drive list taps in Explore are unreliable (row offset/inertia opened wrong files repeatedly).
+- Koala Connect bridge idea (Tyler, Dec 22, 2026): ideal UX is phone Connects to Mark's VM Koala, edits sync live. Blocker: Muse built-in Tailscale client is outgoing-TCP-only, accepts no connections, no UDP, so VM Koala cannot be discovered or accept a Connect session that way. Options: capture phone-laptop Connect protocol to assess reimplementation, feature-request direct-IP/remote Connect from Koala dev, or laptop-as-peer with Mark syncing data to it.
+- Feature request sent Dec 22, 2026 to support@koalasampler.com (Tyler approved exact text): Koala Connect across networks via connect-by-address or documented protocol/ports. No prior online discussion of remote Connect found Dec 22, 2026; official docs say same Wi-Fi only.
+- Stretch enum confirmed Dec 22, 2026: stretch=2 is RETRO (Tyler verified in app, clicks gone). Tyler prefers BEATS for Rhodes sample; MarkVMLofi4 built with stretch=3 (guessed BEATS, following manual order MODERN/RETRO/BEATS/REPITCH/CYCLIC), unconfirmed.
+- Macro Bar Koala Sync idea (Dec 22, 2026): Tyler rejected laptop-as-peer (sync the phone directly instead). Koala manual says the Koala folder "shows up as 'Koala' in other apps' file pickers", implying a DocumentsProvider, so ACTION_OPEN_DOCUMENT_TREE may grant Macro Bar persistent access to Koala/songs despite app-scoped storage. Direct Android/data grants are blocked on Android 11+ and MANAGE_EXTERNAL_STORAGE still excludes other apps' Android/data, so neither is a route. Unknown: whether Koala's provider allows file creation (may be read-only for backup) and whether LOAD sees new files without restart. Antigravity prompt drafted Dec 22, 2026 (~/workspace/proactivity/koala-macro-bar-sync/antigravity-koala-sync-prompt.txt) as probe-first: grant + test-write gate, then manual one-tap Drive-to-songs sync, never overwriting songs Macro Bar did not create. Tyler copied the prompt Dec 22, 2026 evening ready to submit to Antigravity; Mark recommended the strongest Claude Opus option on High effort.
+- Antigravity quota (Tyler, Dec 22, 2026): weekly, not monthly; 68% weekly remaining that evening, 5-hour limit separate and refills. Quota constraint softer than assumed. Claude Opus allowance in Antigravity is tiny by comparison (hit its limit during file-reading on Dec 22, 2026, reset 12:37am); switching the same session to Gemini Neon preserved context and finished the build.
+- Koala Sync built Dec 22, 2026: PR #16 (probe-first SAF grant + test-write gate, then one-tap Drive-to-Koala/songs sync; never overwrites songs Macro Bar did not create, refuses to overwrite its own copy if modified in Koala, MD5+size verify, .partial-then-rename) merged with Tyler's approval; build 33 installed on his phone that evening. Updating Macro Bar kills any live Explore session (the driving app replaces itself), so restart Explore after an update before driving tests. Probe verdict still pending as of Dec 22, 2026 evening: Grant + Test write decides whether Koala's DocumentsProvider allows file creation. First sync pulls every .koala in the Agent Bridge root (MarkVMTest, Lofi2, Lofi3, Lofi4).
