@@ -67,6 +67,11 @@ class DriveAuthManager(
         return GoogleSignIn.hasPermissions(account, *scopes)
     }
 
+    fun hasReadOnlyScope(): Boolean {
+        val account = getLastSignedInAccount() ?: return false
+        return GoogleSignIn.hasPermissions(account, Scope(ExploreConstants.DRIVE_READONLY_SCOPE))
+    }
+
     fun getSignedInEmail(): String? = getLastSignedInAccount()?.email
 
     fun parseSignInResult(data: Intent?): Result<GoogleSignInAccount> {

@@ -1,6 +1,10 @@
 package com.koalamacrobar.sync
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withTimeout
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 
 /** Persistence for what Macro Bar itself has written into a given songs folder. */
@@ -29,6 +33,9 @@ class KoalaSongSyncer(
     private val folderKey: String,
     private val cacheDir: File,
     private val clock: () -> Long = System::currentTimeMillis,
+    private val authTimeoutMs: Long = KoalaSyncConstants.AUTH_TIMEOUT_MS,
+    private val listTimeoutMs: Long = KoalaSyncConstants.LIST_TIMEOUT_MS,
+    private val downloadTimeoutMs: Long = KoalaSyncConstants.DOWNLOAD_TIMEOUT_MS,
     private val log: (String) -> Unit = {}
 ) {
 
@@ -36,20 +43,39 @@ class KoalaSongSyncer(
         val startedAt = clock()
         val items = mutableListOf<SyncItemResult>()
 
+        // Phase 1: Drive auth check.
+        log("Auth: checking Drive access token…")
+        try {
+            runTimed(authTimeoutMs, "Drive auth") { source.checkAuth() }
+            log("Auth: OK")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            return fatal(startedAt, "Drive auth failed: ${describeThrowable(t)}", t)
+        }
+
+        // Phase 2: Local Koala songs folder listing.
+        log("Koala folder: listing songs…")
         val initialListing = try {
             folder.listChildren()
         } catch (t: Throwable) {
-            return fatal(startedAt, "Could not list Koala's songs folder: ${describeThrowable(t)}")
+            return fatal(startedAt, "Could not list Koala's songs folder: ${describeThrowable(t)}", t)
         }
         val local = cleanUpPendingPartials(initialListing)
+        log("Koala folder: ${local.size} entr${if (local.size == 1) "y" else "ies"}")
 
+        // Phase 3: List Drive .koala files.
+        log("Drive: listing .koala files…")
         val driveFiles = try {
-            source.listSongs()
+            runTimed(listTimeoutMs, "Drive file list") { source.listSongs() }
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             return fatal(startedAt, "Could not list Drive folder: ${describeThrowable(t)}", t)
         }
-        log("Drive: ${driveFiles.size} .koala file(s); Koala songs folder: ${local.size} entr${if (local.size == 1) "y" else "ies"}")
+        log("Drive: ${driveFiles.size} .koala file(s) found")
 
+        // Phase 4: Plan & execute per file.
         val plan = KoalaSyncPlanner.plan(driveFiles, local, store.records(folderKey))
         for (item in plan) {
             val result = when (item) {
@@ -61,12 +87,29 @@ class KoalaSongSyncer(
             items += result
         }
 
-        return SyncReport(
+        val report = SyncReport(
             startedAtMs = startedAt,
             finishedAtMs = clock(),
             driveFileCount = driveFiles.size,
             items = items
         )
+        log(
+            "Sync done: ${report.named(SyncOutcome.DOWNLOADED).size} downloaded, " +
+                "${report.named(SyncOutcome.REPLACED).size} replaced, " +
+                "${report.named(SyncOutcome.ALREADY_SYNCED).size} already synced, " +
+                "${report.named(SyncOutcome.SKIPPED).size} skipped, " +
+                "${report.named(SyncOutcome.FAILED).size} failed"
+        )
+        return report
+    }
+
+    private suspend fun <T> runTimed(timeoutMs: Long, label: String, block: suspend () -> T): T {
+        return try {
+            withTimeout(timeoutMs) { block() }
+        } catch (e: TimeoutCancellationException) {
+            val seconds = (timeoutMs + 999L) / 1000L
+            throw IOException("$label timed out after ${seconds}s", e)
+        }
     }
 
     private fun fatal(startedAt: Long, message: String, cause: Throwable? = null): SyncReport {
@@ -118,8 +161,14 @@ class KoalaSongSyncer(
         val cacheFile = File(cacheDir, "dl-" + drive.id.replace(Regex("[^A-Za-z0-9_-]"), "_") + ".tmp")
         try {
             // 1. Download to app cache and verify before touching Koala's folder at all.
+            val actionVerb = if (existing != null) "Downloading replacement" else "Downloading"
+            log("$actionVerb ${drive.name} (${formatBytes(expectedSize)})…")
             val downloaded = try {
-                source.download(drive, cacheFile)
+                runTimed(downloadTimeoutMs, "Download ${drive.name}") {
+                    source.download(drive, cacheFile)
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 throw SyncFailure("download failed: ${describeThrowable(t)}")
             }
@@ -134,6 +183,7 @@ class KoalaSongSyncer(
             }
 
             // 2. Write into Koala's songs folder.
+            log("Writing ${drive.name} to Koala/songs…")
             val finalDocId = writeVerified(drive.name, cacheFile, expectedSize, existing, local, notes)
 
             // 3. Record ownership using the provider's own listing values.
@@ -166,6 +216,8 @@ class KoalaSongSyncer(
                 if (existing != null) SyncOutcome.REPLACED else SyncOutcome.DOWNLOADED,
                 (listOf("$base, ${formatBytes(expectedSize)}") + notes).joinToString("; ")
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (f: SyncFailure) {
             return SyncItemResult(drive.name, SyncOutcome.FAILED, (listOf(f.message.orEmpty()) + notes).joinToString("; "))
         } catch (t: Throwable) {

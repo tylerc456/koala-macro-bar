@@ -2,7 +2,10 @@ package com.koalamacrobar.explore
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -11,6 +14,8 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import kotlin.coroutines.resume
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -281,7 +286,7 @@ class GoogleDriveBridgeClient(
             if (pageToken != null) builder.addQueryParameter("pageToken", pageToken)
             val url = builder.build()
 
-            val responseText = executeWithRetry("listChildFiles") { token ->
+            val responseText = executeCancellableTextWithRetry("listChildFiles") { token ->
                 Request.Builder()
                     .url(url)
                     .header("Authorization", "Bearer $token")
@@ -290,6 +295,7 @@ class GoogleDriveBridgeClient(
             }
             val (files, next) = parseFileListPage(responseText)
             out += files
+            if (next == pageToken) break
             pageToken = next
             pages++
         } while (pageToken != null && pages < maxPages)
@@ -451,9 +457,82 @@ class GoogleDriveBridgeClient(
         }
 
     /**
+     * Cancellable GET helper used by [listChildFiles] so coroutine timeouts (`withTimeout`)
+     * cancel the underlying OkHttp [Call] immediately. Kept separate from [executeWithRetry] so
+     * Explore Mode's HTTP path is untouched.
+     */
+    private suspend fun executeCancellableTextWithRetry(
+        operationName: String,
+        requestFactory: (token: String) -> Request
+    ): String {
+        var lastError: Throwable? = null
+        for (attempt in 1..retryPolicy.maxAttempts) {
+            try {
+                val token = tokenProvider.getAccessToken()
+                val first = executeSingleCancellableText(requestFactory(token))
+                if (first.isSuccess) return first.getOrThrow()
+                val error = first.exceptionOrNull()
+                if (error is DriveHttpException && error.statusCode == 401) {
+                    tokenProvider.invalidateToken(token)
+                    val refreshed = tokenProvider.getAccessToken()
+                    return executeSingleCancellableText(requestFactory(refreshed)).getOrThrow()
+                }
+                throw error ?: IOException("Unknown Drive request failure")
+            } catch (e: DriveAuthException) {
+                throw e
+            } catch (e: DriveHttpException) {
+                lastError = e
+                if (!e.isRetryable || attempt >= retryPolicy.maxAttempts) throw e
+                sleepFn(retryPolicy.computeDelayMs(attempt, e.retryAfterSeconds))
+            } catch (e: IOException) {
+                lastError = e
+                if (attempt >= retryPolicy.maxAttempts) {
+                    throw IOException("Drive $operationName failed after $attempt attempts: ${e.message}", e)
+                }
+                sleepFn(retryPolicy.computeDelayMs(attempt))
+            }
+        }
+        throw lastError ?: IOException("Drive $operationName failed")
+    }
+
+    private suspend fun executeSingleCancellableText(request: Request): Result<String> =
+        suspendCancellableCoroutine { cont ->
+            val call = httpClient.newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resume(Result.failure(e))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = try {
+                        response.use { resp ->
+                            val bodyText = resp.body?.string().orEmpty()
+                            if (resp.isSuccessful) {
+                                Result.success(bodyText)
+                            } else {
+                                val retryAfter = resp.header("Retry-After")?.toLongOrNull()
+                                Result.failure(
+                                    DriveHttpException(
+                                        statusCode = resp.code,
+                                        responseBody = bodyText,
+                                        retryAfterSeconds = retryAfter
+                                    )
+                                )
+                            }
+                        }
+                    } catch (e: IOException) {
+                        Result.failure(e)
+                    }
+                    if (cont.isActive) cont.resume(result)
+                }
+            })
+        }
+
+    /**
      * Binary counterpart of [executeWithRetry] used by [downloadToFile]: same retry policy and
      * one-shot token refresh on HTTP 401, but streams the response body to [dest] instead of
-     * buffering it as a String. Kept separate so the existing Explore text path is unchanged.
+     * buffering it as a String, and cancels the OkHttp [Call] immediately on coroutine timeout.
      */
     private suspend fun executeDownloadWithRetry(
         operationName: String,
@@ -491,39 +570,56 @@ class GoogleDriveBridgeClient(
     }
 
     private suspend fun executeSingleDownload(request: Request, dest: File): Result<Long> =
-        withContext(Dispatchers.IO) {
-            try {
-                httpClient.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) {
-                        val bodyText = response.body?.string().orEmpty()
-                        val retryAfter = response.header("Retry-After")?.toLongOrNull()
-                        return@withContext Result.failure(
-                            DriveHttpException(
-                                statusCode = response.code,
-                                responseBody = bodyText,
-                                retryAfterSeconds = retryAfter
-                            )
-                        )
-                    }
-                    val body = response.body ?: return@withContext Result.failure(IOException("Empty response body"))
-                    dest.parentFile?.mkdirs()
-                    var total = 0L
-                    body.byteStream().use { input ->
-                        dest.outputStream().use { output ->
-                            val buf = ByteArray(64 * 1024)
-                            while (true) {
-                                val n = input.read(buf)
-                                if (n < 0) break
-                                output.write(buf, 0, n)
-                                total += n
+        suspendCancellableCoroutine { cont ->
+            val call = httpClient.newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resume(Result.failure(e))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = try {
+                        response.use { resp ->
+                            if (!resp.isSuccessful) {
+                                val bodyText = resp.body?.string().orEmpty()
+                                val retryAfter = resp.header("Retry-After")?.toLongOrNull()
+                                Result.failure(
+                                    DriveHttpException(
+                                        statusCode = resp.code,
+                                        responseBody = bodyText,
+                                        retryAfterSeconds = retryAfter
+                                    )
+                                )
+                            } else {
+                                val body = resp.body
+                                    ?: return@use Result.failure(IOException("Empty response body"))
+                                dest.parentFile?.mkdirs()
+                                var total = 0L
+                                body.byteStream().use { input ->
+                                    dest.outputStream().use { output ->
+                                        val buf = ByteArray(64 * 1024)
+                                        while (cont.isActive) {
+                                            val n = input.read(buf)
+                                            if (n < 0) break
+                                            output.write(buf, 0, n)
+                                            total += n
+                                        }
+                                    }
+                                }
+                                if (!cont.isActive) {
+                                    Result.failure(IOException("Download cancelled"))
+                                } else {
+                                    Result.success(total)
+                                }
                             }
                         }
+                    } catch (e: IOException) {
+                        Result.failure(e)
                     }
-                    Result.success(total)
+                    if (cont.isActive) cont.resume(result)
                 }
-            } catch (e: IOException) {
-                Result.failure(e)
-            }
+            })
         }
 
     companion object {

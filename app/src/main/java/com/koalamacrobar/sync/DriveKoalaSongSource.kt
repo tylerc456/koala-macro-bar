@@ -1,7 +1,14 @@
 package com.koalamacrobar.sync
 
+import com.koalamacrobar.explore.DriveTokenProvider
 import com.koalamacrobar.explore.GoogleDriveBridgeClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.File
+import java.util.concurrent.Executors
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * [KoalaSongSource] backed by Macro Bar's existing [GoogleDriveBridgeClient] and OAuth session.
@@ -9,8 +16,29 @@ import java.io.File
  */
 class DriveKoalaSongSource(
     private val driveClient: GoogleDriveBridgeClient,
-    private val folderId: String = KoalaSyncConstants.AGENT_BRIDGE_FOLDER_ID
+    private val folderId: String = KoalaSyncConstants.AGENT_BRIDGE_FOLDER_ID,
+    private val tokenProvider: DriveTokenProvider? = null
 ) : KoalaSongSource {
+
+    override suspend fun checkAuth() {
+        val provider = tokenProvider ?: return
+        // GoogleAuthUtil.getToken() is a blocking Play Services IPC call that does not check
+        // coroutine cancellation. Running it on a daemon thread bridged through
+        // suspendCancellableCoroutine guarantees withTimeout() returns immediately if IPC hangs.
+        suspendCancellableCoroutine<Unit> { cont ->
+            val future = AUTH_EXECUTOR.submit {
+                try {
+                    runBlocking(Dispatchers.IO) {
+                        provider.getAccessToken()
+                    }
+                    if (cont.isActive) cont.resume(Unit)
+                } catch (t: Throwable) {
+                    if (cont.isActive) cont.resumeWithException(t)
+                }
+            }
+            cont.invokeOnCancellation { future.cancel(true) }
+        }
+    }
 
     override suspend fun listSongs(): List<DriveSongFile> {
         return driveClient.listChildFiles(folderId)
@@ -28,4 +56,10 @@ class DriveKoalaSongSource(
 
     override suspend fun download(file: DriveSongFile, dest: File): Long =
         driveClient.downloadToFile(file.id, dest)
+
+    companion object {
+        private val AUTH_EXECUTOR = Executors.newCachedThreadPool { r ->
+            Thread(r, "koala-sync-auth").apply { isDaemon = true }
+        }
+    }
 }
