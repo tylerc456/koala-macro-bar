@@ -5,6 +5,7 @@ import com.koalamacrobar.explore.VoiceAskConstants
 import com.koalamacrobar.explore.VoiceAskRecording
 import com.koalamacrobar.explore.VoiceAskUploadOutcome
 import com.koalamacrobar.explore.VoiceAskUploader
+import com.koalamacrobar.sync.HandoffCapture
 import com.koalamacrobar.sync.InstructionsUploadTarget
 import com.koalamacrobar.sync.KoalaInstructionsUploader
 import com.koalamacrobar.sync.KoalaSongSyncer
@@ -44,7 +45,9 @@ class InstructionsPadUploader(
     private val tempDir: File,
     private val deviceName: String = "Android",
     private val appVersion: String = "",
-    private val nowMs: () -> Long = System::currentTimeMillis
+    private val nowMs: () -> Long = System::currentTimeMillis,
+    /** Captures Tyler's current Koala song for handoff; null disables / no song found. */
+    private val captureCurrentSong: (suspend () -> HandoffCapture?)? = null
 ) : InstructionsPadAudioUploader {
 
     override suspend fun upload(
@@ -146,6 +149,29 @@ class InstructionsPadUploader(
                     )
                 }
 
+                // Current-song handoff: upload the song Tyler is working on so Mark edits
+                // that exact song and publishes it back under the same name.
+                var handoff: HandoffCapture? = null
+                if (captureCurrentSong != null && !state.handoffSongUploaded) {
+                    onPhase("Capturing current song…")
+                    handoff = runCatching { captureCurrentSong.invoke() }.getOrNull()
+                    if (handoff != null) {
+                        val songFileName = "handoff-$baseName-${handoff.record.songName}"
+                        onPhase("Uploading ${handoff.record.songName}…")
+                        target.uploadFile(
+                            parentId = inboxFolderId,
+                            fileName = songFileName,
+                            mimeType = "application/octet-stream",
+                            file = handoff.baseFile
+                        )
+                        state = state.copy(
+                            handoffSongName = handoff.record.songName,
+                            handoffSongFileName = songFileName,
+                            handoffSongUploaded = true
+                        )
+                    }
+                }
+
                 if (!state.inboxMetadataUploaded) {
                     onPhase("Uploading $metadataFileName…")
                     val audioSize = recording.audioFile.length()
@@ -159,7 +185,9 @@ class InstructionsPadUploader(
                         uploadedAtIso = uploadedAtIso,
                         exploreSessionId = voiceResult.sessionFolder.name,
                         device = deviceName,
-                        appVersion = appVersion
+                        appVersion = appVersion,
+                        handoffSongName = state.handoffSongName,
+                        handoffSongFile = state.handoffSongFileName
                     )
                     target.uploadText(
                         parentId = inboxFolderId,
@@ -226,6 +254,11 @@ class InstructionsPadUploader(
             put("explore_session", exploreSessionId)
             put("device", device)
             if (appVersion.isNotBlank()) put("app_version", appVersion)
+            if (!handoffSongName.isNullOrBlank()) {
+                put("handoff_song_name", handoffSongName)
+                put("publish_back_as", handoffSongName)
+            }
+            if (!handoffSongFile.isNullOrBlank()) put("handoff_song_file", handoffSongFile)
         }.toString(2) + "\n"
     }
 }

@@ -73,8 +73,9 @@
     <string name="cd_sync_overlay_dismiss">Dismiss sync status</string>
 
     <!-- Floating INSTRUCTIONS Pad -->
-    <string name="cd_instructions_pad">Floating Koala INSTRUCTIONS pad. Tap to sync and record or sync ready output; drag to move; long-press for menu.</string>
-    <string name="pad_label_instructions">INSTRUCTIONS</string>
+    <string name="cd_instructions_pad">Floating Koala IDEA pad. Tap to sync and record or sync ready output; drag to move; long-press for menu.</string>
+    <string name="cd_pad_lightbulb">Idea</string>
+    <string name="pad_label_idea">IDEA</string>
     <string name="pad_label_syncing">SYNCING…</string>
     <string name="pad_label_recording">REC • STOP</string>
     <string name="pad_label_uploading">UPLOADING…</string>

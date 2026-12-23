@@ -169,6 +169,7 @@ object KoalaSyncManager {
                     instructionStore = syncPrefs,
                     deviceName = buildDeviceLabel(),
                     appVersion = appVersion,
+                    handoffStore = CurrentSongHandoffStore(File(appContext.cacheDir, "handoff")),
                     log = { line -> progressLog(line) }
                 )
                 syncer.run() to syncer.lastFatalCause
