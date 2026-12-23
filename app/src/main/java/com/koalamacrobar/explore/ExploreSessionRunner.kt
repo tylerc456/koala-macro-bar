@@ -60,6 +60,19 @@ object AccessibilityExploreDeviceController : ExploreDeviceController {
         MacroExecutionBridge.performGlobalAction(action)
 }
 
+/**
+ * Optional pre-created Explore session folder (used by Voice ASK after uploading `prompt.m4a`,
+ * `ask.json`, and optionally `step-001.jpg`/`step-001.json`) so [ExploreSessionRunner] polls
+ * that exact session folder without creating a second folder or overwriting step 1.
+ */
+data class PreparedExploreSession(
+    val sessionFolder: DriveFolder,
+    val initialStepAlreadyUploaded: Boolean = false,
+    val initialScreenWidth: Int? = null,
+    val initialScreenHeight: Int? = null,
+    val initialLastAction: String = VoiceAskConstants.ASK_TYPE_VOICE
+)
+
 data class ExploreRunConfig(
     val bridgeFolderId: String,
     val maxSteps: Int = ExploreConstants.MAX_STEPS,
@@ -67,7 +80,8 @@ data class ExploreRunConfig(
     val maxDurationMs: Long = ExploreConstants.MAX_DURATION_MS,
     val pollIntervalMs: Long = ExploreConstants.POLL_INTERVAL_MS,
     val pollTimeoutMs: Long = ExploreConstants.POLL_TIMEOUT_MS,
-    val maxUploadRetryWindowMs: Long = 10L * 60L * 1000L
+    val maxUploadRetryWindowMs: Long = 10L * 60L * 1000L,
+    val preparedSession: PreparedExploreSession? = null
 )
 
 data class ExploreSessionResult(
@@ -121,73 +135,93 @@ class ExploreSessionRunner(
         tempDir.mkdirs()
 
         try {
-            onState(
-                ExploreState.Running(
-                    sessionId = baseSessionName,
-                    step = 0,
-                    phase = "Preparing Drive folders"
-                )
-            )
-
-            val sessionFolder = coroutineScope {
-                val preStepJob = if (beforeFirstStep != null) {
-                    launch { beforeFirstStep() }
-                } else {
-                    null
-                }
-
-                val exploreFolder = runWithTransientRetry(
-                    deadlineMs = deadlineMs,
-                    maxWindowMs = config.maxUploadRetryWindowMs,
-                    onRetry = { msg ->
-                        onState(
-                            ExploreState.Running(
-                                sessionId = baseSessionName,
-                                step = 0,
-                                phase = "Preparing Drive folders",
-                                detail = msg
-                            )
-                        )
-                    }
-                ) {
-                    drive.findOrCreateFolder(
-                        name = ExploreConstants.EXPLORE_SUBFOLDER_NAME,
-                        parentId = config.bridgeFolderId
-                    )
-                }
-
-                val createdSessionFolder = runWithTransientRetry(
-                    deadlineMs = deadlineMs,
-                    maxWindowMs = config.maxUploadRetryWindowMs,
-                    onRetry = { msg ->
-                        onState(
-                            ExploreState.Running(
-                                sessionId = baseSessionName,
-                                step = 0,
-                                phase = "Creating session folder",
-                                detail = msg
-                            )
-                        )
-                    }
-                ) {
-                    drive.createUniqueSessionFolder(
-                        exploreFolderId = exploreFolder.id,
-                        baseName = baseSessionName
-                    )
-                }
-
-                sessionFolderId = createdSessionFolder.id
-                sessionId = createdSessionFolder.name
+            val prepared = config.preparedSession
+            val sessionFolder = if (prepared != null) {
+                sessionFolderId = prepared.sessionFolder.id
+                sessionId = prepared.sessionFolder.name
                 logStore.startSession(
-                    sessionId = createdSessionFolder.name,
+                    sessionId = prepared.sessionFolder.name,
                     startedAtIso = nowIso()
                 )
+                onState(
+                    ExploreState.Running(
+                        sessionId = prepared.sessionFolder.name,
+                        step = 0,
+                        phase = "Voice ASK sent — waiting for Mark",
+                        lastAction = prepared.initialLastAction
+                    )
+                )
+                beforeFirstStep?.invoke()
+                prepared.sessionFolder
+            } else {
+                onState(
+                    ExploreState.Running(
+                        sessionId = baseSessionName,
+                        step = 0,
+                        phase = "Preparing Drive folders"
+                    )
+                )
 
-                preStepJob?.join()
-                createdSessionFolder
+                coroutineScope {
+                    val preStepJob = if (beforeFirstStep != null) {
+                        launch { beforeFirstStep() }
+                    } else {
+                        null
+                    }
+
+                    val exploreFolder = runWithTransientRetry(
+                        deadlineMs = deadlineMs,
+                        maxWindowMs = config.maxUploadRetryWindowMs,
+                        onRetry = { msg ->
+                            onState(
+                                ExploreState.Running(
+                                    sessionId = baseSessionName,
+                                    step = 0,
+                                    phase = "Preparing Drive folders",
+                                    detail = msg
+                                )
+                            )
+                        }
+                    ) {
+                        drive.findOrCreateFolder(
+                            name = ExploreConstants.EXPLORE_SUBFOLDER_NAME,
+                            parentId = config.bridgeFolderId
+                        )
+                    }
+
+                    val createdSessionFolder = runWithTransientRetry(
+                        deadlineMs = deadlineMs,
+                        maxWindowMs = config.maxUploadRetryWindowMs,
+                        onRetry = { msg ->
+                            onState(
+                                ExploreState.Running(
+                                    sessionId = baseSessionName,
+                                    step = 0,
+                                    phase = "Creating session folder",
+                                    detail = msg
+                                )
+                            )
+                        }
+                    ) {
+                        drive.createUniqueSessionFolder(
+                            exploreFolderId = exploreFolder.id,
+                            baseName = baseSessionName
+                        )
+                    }
+
+                    sessionFolderId = createdSessionFolder.id
+                    sessionId = createdSessionFolder.name
+                    logStore.startSession(
+                        sessionId = createdSessionFolder.name,
+                        startedAtIso = nowIso()
+                    )
+
+                    preStepJob?.join()
+                    createdSessionFolder
+                }
             }
 
-            var lastAction = "start"
+            var lastAction = prepared?.initialLastAction ?: "start"
 
             for (step in 1..config.maxSteps) {
                 currentCoroutineContext().ensureActive()
@@ -206,121 +240,139 @@ class ExploreSessionRunner(
                 }
 
                 currentStep = step
-                onState(
-                    ExploreState.Running(
-                        sessionId = sessionFolder.name,
-                        step = step,
-                        phase = "Capturing screenshot",
-                        lastAction = lastAction
-                    )
-                )
-
                 val screenshotFileName = ExploreJsonCodec.stepScreenshotFileName(step)
                 val metaFileName = ExploreJsonCodec.stepMetadataFileName(step)
                 val actionFileName = ExploreJsonCodec.stepActionFileName(step)
-                val localPng = File(tempDir, screenshotFileName)
 
-                val captured = device.captureScreenshot(localPng).getOrElse { err ->
-                    isError = true
-                    endReason = "Screenshot capture failed at step $step: ${err.message}"
-                    logStore.recordStep(
-                        ExploreLogEntry(
-                            step = step,
-                            action = "capture_error",
-                            reason = endReason,
-                            timestamp = nowIso(),
-                            status = "error"
-                        )
-                    )
-                    return@run finishAndBuildResult(
-                        sessionId = sessionId,
-                        sessionFolderId = sessionFolderId,
-                        totalSteps = currentStep,
-                        totalExecutedActions = totalExecutedActions,
-                        endReason = endReason,
-                        isError = true,
-                        wasCancelled = false,
-                        onState = onState
-                    )
-                }
+                val reusePreUploadedStep1 = step == 1 &&
+                    prepared != null &&
+                    prepared.initialStepAlreadyUploaded &&
+                    prepared.initialScreenWidth != null &&
+                    prepared.initialScreenHeight != null
 
-                try {
+                val stepScreenW: Int
+                val stepScreenH: Int
+
+                if (reusePreUploadedStep1) {
+                    stepScreenW = prepared!!.initialScreenWidth!!
+                    stepScreenH = prepared.initialScreenHeight!!
+                } else {
                     onState(
                         ExploreState.Running(
                             sessionId = sessionFolder.name,
                             step = step,
-                            phase = "Uploading $screenshotFileName",
+                            phase = "Capturing screenshot",
                             lastAction = lastAction
                         )
                     )
 
-                    // Upload screenshot first so the agent always finds it ready when step-NNN.json appears.
-                    runWithTransientRetry(
-                        deadlineMs = deadlineMs,
-                        maxWindowMs = config.maxUploadRetryWindowMs,
-                        onRetry = { msg ->
-                            onState(
-                                ExploreState.Running(
-                                    sessionId = sessionFolder.name,
-                                    step = step,
-                                    phase = "Uploading $screenshotFileName",
-                                    lastAction = lastAction,
-                                    detail = msg
-                                )
+                    val localPng = File(tempDir, screenshotFileName)
+
+                    val captured = device.captureScreenshot(localPng).getOrElse { err ->
+                        isError = true
+                        endReason = "Screenshot capture failed at step $step: ${err.message}"
+                        logStore.recordStep(
+                            ExploreLogEntry(
+                                step = step,
+                                action = "capture_error",
+                                reason = endReason,
+                                timestamp = nowIso(),
+                                status = "error"
                             )
-                        }
-                    ) {
-                        drive.uploadFile(
-                            parentId = sessionFolder.id,
-                            fileName = screenshotFileName,
-                            mimeType = "image/jpeg",
-                            file = captured.file
+                        )
+                        return@run finishAndBuildResult(
+                            sessionId = sessionId,
+                            sessionFolderId = sessionFolderId,
+                            totalSteps = currentStep,
+                            totalExecutedActions = totalExecutedActions,
+                            endReason = endReason,
+                            isError = true,
+                            wasCancelled = false,
+                            onState = onState
                         )
                     }
 
-                    val stepMeta = ExploreStepMetadata(
-                        step = step,
-                        screenW = captured.width,
-                        screenH = captured.height,
-                        lastAction = lastAction,
-                        timestamp = nowIso()
-                    )
-                    val metaJson = ExploreJsonCodec.serializeStepMetadata(stepMeta)
+                    stepScreenW = captured.width
+                    stepScreenH = captured.height
 
-                    onState(
-                        ExploreState.Running(
-                            sessionId = sessionFolder.name,
+                    try {
+                        onState(
+                            ExploreState.Running(
+                                sessionId = sessionFolder.name,
+                                step = step,
+                                phase = "Uploading $screenshotFileName",
+                                lastAction = lastAction
+                            )
+                        )
+
+                        // Upload screenshot first so the agent always finds it ready when step-NNN.json appears.
+                        runWithTransientRetry(
+                            deadlineMs = deadlineMs,
+                            maxWindowMs = config.maxUploadRetryWindowMs,
+                            onRetry = { msg ->
+                                onState(
+                                    ExploreState.Running(
+                                        sessionId = sessionFolder.name,
+                                        step = step,
+                                        phase = "Uploading $screenshotFileName",
+                                        lastAction = lastAction,
+                                        detail = msg
+                                    )
+                                )
+                            }
+                        ) {
+                            drive.uploadFile(
+                                parentId = sessionFolder.id,
+                                fileName = screenshotFileName,
+                                mimeType = "image/jpeg",
+                                file = captured.file
+                            )
+                        }
+
+                        val stepMeta = ExploreStepMetadata(
                             step = step,
-                            phase = "Uploading $metaFileName",
-                            lastAction = lastAction
+                            screenW = stepScreenW,
+                            screenH = stepScreenH,
+                            lastAction = lastAction,
+                            timestamp = nowIso()
                         )
-                    )
+                        val metaJson = ExploreJsonCodec.serializeStepMetadata(stepMeta)
 
-                    runWithTransientRetry(
-                        deadlineMs = deadlineMs,
-                        maxWindowMs = config.maxUploadRetryWindowMs,
-                        onRetry = { msg ->
-                            onState(
-                                ExploreState.Running(
-                                    sessionId = sessionFolder.name,
-                                    step = step,
-                                    phase = "Uploading $metaFileName",
-                                    lastAction = lastAction,
-                                    detail = msg
+                        onState(
+                            ExploreState.Running(
+                                sessionId = sessionFolder.name,
+                                step = step,
+                                phase = "Uploading $metaFileName",
+                                lastAction = lastAction
+                            )
+                        )
+
+                        runWithTransientRetry(
+                            deadlineMs = deadlineMs,
+                            maxWindowMs = config.maxUploadRetryWindowMs,
+                            onRetry = { msg ->
+                                onState(
+                                    ExploreState.Running(
+                                        sessionId = sessionFolder.name,
+                                        step = step,
+                                        phase = "Uploading $metaFileName",
+                                        lastAction = lastAction,
+                                        detail = msg
+                                    )
                                 )
+                            }
+                        ) {
+                            drive.uploadText(
+                                parentId = sessionFolder.id,
+                                fileName = metaFileName,
+                                mimeType = "application/json",
+                                content = metaJson
                             )
                         }
-                    ) {
-                        drive.uploadText(
-                            parentId = sessionFolder.id,
-                            fileName = metaFileName,
-                            mimeType = "application/json",
-                            content = metaJson
-                        )
+                    } finally {
+                        // Keep app cache clean over long overnight runs.
+                        localPng.delete()
                     }
-                } finally {
-                    // Keep app cache clean over long overnight runs.
-                    localPng.delete()
                 }
 
                 // Poll for step-NNN-action.json
@@ -346,8 +398,8 @@ class ExploreSessionRunner(
                                 step = step,
                                 action = "poll_timeout",
                                 reason = endReason,
-                                screenW = captured.width,
-                                screenH = captured.height,
+                                screenW = stepScreenW,
+                                screenH = stepScreenH,
                                 timestamp = nowIso(),
                                 status = "timeout"
                             )
@@ -362,8 +414,8 @@ class ExploreSessionRunner(
                                 step = step,
                                 action = "cap_duration",
                                 reason = endReason,
-                                screenW = captured.width,
-                                screenH = captured.height,
+                                screenW = stepScreenW,
+                                screenH = stepScreenH,
                                 timestamp = nowIso(),
                                 status = "ended"
                             )
@@ -378,8 +430,8 @@ class ExploreSessionRunner(
                                 step = step,
                                 action = "poll_error",
                                 reason = endReason,
-                                screenW = captured.width,
-                                screenH = captured.height,
+                                screenW = stepScreenW,
+                                screenH = stepScreenH,
                                 timestamp = nowIso(),
                                 status = "error"
                             )
@@ -399,8 +451,8 @@ class ExploreSessionRunner(
                                 action = action.action.wireValue,
                                 element = action.element,
                                 reason = action.reason,
-                                screenW = captured.width,
-                                screenH = captured.height,
+                                screenW = stepScreenW,
+                                screenH = stepScreenH,
                                 timestamp = nowIso(),
                                 status = "done"
                             )
@@ -417,8 +469,8 @@ class ExploreSessionRunner(
                                 action = action.action.wireValue,
                                 element = action.element,
                                 reason = action.reason,
-                                screenW = captured.width,
-                                screenH = captured.height,
+                                screenW = stepScreenW,
+                                screenH = stepScreenH,
                                 timestamp = nowIso(),
                                 status = "stopped"
                             )
@@ -455,8 +507,8 @@ class ExploreSessionRunner(
                         )
                         val execResult = dispatchSingleAction(
                             action = action,
-                            screenW = captured.width,
-                            screenH = captured.height
+                            screenW = stepScreenW,
+                            screenH = stepScreenH
                         )
                         totalExecutedActions++
                         logStore.recordStep(
@@ -473,8 +525,8 @@ class ExploreSessionRunner(
                                 y2 = action.y2,
                                 durationMs = swipeDurationMs,
                                 globalAction = action.globalAction?.wireValue,
-                                screenW = captured.width,
-                                screenH = captured.height,
+                                screenW = stepScreenW,
+                                screenH = stepScreenH,
                                 timestamp = nowIso(),
                                 status = if (execResult.isSuccess) "ok" else "gesture_failed"
                             )
@@ -542,8 +594,8 @@ class ExploreSessionRunner(
                             val execResult = try {
                                 dispatchSingleAction(
                                     action = subAction,
-                                    screenW = captured.width,
-                                    screenH = captured.height
+                                    screenW = stepScreenW,
+                                    screenH = stepScreenH
                                 )
                             } catch (_: CancellationException) {
                                 interrupted = true
@@ -631,8 +683,8 @@ class ExploreSessionRunner(
                                 subActions = subActionLogs.toList(),
                                 interrupted = interrupted,
                                 interruptedAtIndex = interruptedAtIndex,
-                                screenW = captured.width,
-                                screenH = captured.height,
+                                screenW = stepScreenW,
+                                screenH = stepScreenH,
                                 timestamp = nowIso(),
                                 status = batchStatus
                             )

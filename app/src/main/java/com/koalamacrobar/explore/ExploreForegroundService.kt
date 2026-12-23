@@ -64,11 +64,31 @@ class ExploreForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START_ASK_EXPLORE -> {
-                startExploreSession(openMuseOnStart = true)
+                startExploreSession(openMuseOnStart = true, preparedSession = null)
+                return START_NOT_STICKY
+            }
+            ACTION_START_PREPARED_EXPLORE -> {
+                val folderId = intent?.getStringExtra(EXTRA_SESSION_FOLDER_ID)?.takeIf { it.isNotBlank() }
+                val folderName = intent?.getStringExtra(EXTRA_SESSION_FOLDER_NAME)?.takeIf { it.isNotBlank() }
+                if (folderId != null && folderName != null) {
+                    val stepUploaded = intent.getBooleanExtra(EXTRA_INITIAL_STEP_UPLOADED, false)
+                    val screenW = intent.getIntExtra(EXTRA_INITIAL_SCREEN_W, -1).takeIf { it > 0 }
+                    val screenH = intent.getIntExtra(EXTRA_INITIAL_SCREEN_H, -1).takeIf { it > 0 }
+                    val prepared = PreparedExploreSession(
+                        sessionFolder = DriveFolder(id = folderId, name = folderName),
+                        initialStepAlreadyUploaded = stepUploaded,
+                        initialScreenWidth = screenW,
+                        initialScreenHeight = screenH,
+                        initialLastAction = VoiceAskConstants.ASK_TYPE_VOICE
+                    )
+                    startExploreSession(openMuseOnStart = false, preparedSession = prepared)
+                } else {
+                    startExploreSession(openMuseOnStart = false, preparedSession = null)
+                }
                 return START_NOT_STICKY
             }
             ACTION_START_EXPLORE -> {
-                startExploreSession(openMuseOnStart = false)
+                startExploreSession(openMuseOnStart = false, preparedSession = null)
                 return START_NOT_STICKY
             }
             else -> return START_NOT_STICKY
@@ -98,24 +118,33 @@ class ExploreForegroundService : Service() {
         super.onDestroy()
     }
 
-    private fun startExploreSession(openMuseOnStart: Boolean) {
-        val initialDetail = if (openMuseOnStart) {
-            "Starting Explore & opening Muse..."
-        } else {
-            "Starting Explore session..."
+    private fun startExploreSession(
+        openMuseOnStart: Boolean,
+        preparedSession: PreparedExploreSession? = null
+    ) {
+        val initialDetail = when {
+            preparedSession != null -> "Voice ASK sent — waiting for Mark..."
+            openMuseOnStart -> "Starting Explore & opening Muse..."
+            else -> "Starting Explore session..."
         }
         startAsForeground(step = 0, detail = initialDetail)
 
-        if (sessionJob?.isActive == true) {
-            Toast.makeText(
-                this,
-                "Explore Mode is already running — tap STOP to end.",
-                Toast.LENGTH_SHORT
-            ).show()
-            return
+        val previousJob = sessionJob
+        if (previousJob?.isActive == true) {
+            if (preparedSession == null) {
+                Toast.makeText(
+                    this,
+                    "Explore Mode is already running — tap STOP to end.",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return
+            }
+            // Voice ASK created a fresh session folder; replace the existing polling session cleanly.
+            sessionJob = null
+            previousJob.cancel()
         }
 
-        val validationError = validatePrerequisites()
+        val validationError = validatePrerequisites(requireBridgeFolder = preparedSession == null)
         if (validationError != null) {
             Toast.makeText(this, validationError, Toast.LENGTH_LONG).show()
             ExploreSessionManager.updateState(
@@ -131,25 +160,24 @@ class ExploreForegroundService : Service() {
             return
         }
 
-        val bridgeFolderId = prefs.bridgeFolderId!!
+        val bridgeFolderId = prefs.bridgeFolderId.orEmpty()
 
         // Cancel any running macro so gestures cannot collide.
         MacroExecutionBridge.stopMacro()
 
         acquireWakeLock()
 
-        val banner = ExploreBannerController(
+        val banner = bannerController ?: ExploreBannerController(
             context = this,
             windowManager = windowManager,
             onStopRequested = { stopExploreSession(userRequested = true) }
-        )
-        bannerController = banner
+        ).also { bannerController = it }
         banner.show(
-            step = 0,
-            subtitle = if (openMuseOnStart) {
-                "Opening Muse..."
-            } else {
-                "Preparing Drive folders..."
+            step = if (preparedSession?.initialStepAlreadyUploaded == true) 1 else 0,
+            subtitle = when {
+                preparedSession != null -> "Voice ASK sent — waiting for Mark..."
+                openMuseOnStart -> "Opening Muse..."
+                else -> "Preparing Drive folders..."
             }
         )
 
@@ -218,27 +246,38 @@ class ExploreForegroundService : Service() {
             null
         }
 
-        sessionJob = serviceScope.launch(Dispatchers.Default) {
+        val newJob = serviceScope.launch(Dispatchers.Default) {
+            val currentJob = coroutineContext[Job]
+            if (previousJob != null && previousJob.isActive) {
+                runCatching { previousJob.join() }
+            }
             val runConfig = ExploreRunConfig(
                 bridgeFolderId = bridgeFolderId,
                 maxSteps = ExploreConstants.MAX_STEPS,
                 maxTotalActions = ExploreConstants.MAX_TOTAL_ACTIONS,
                 maxDurationMs = ExploreConstants.MAX_DURATION_MS,
                 pollIntervalMs = ExploreConstants.POLL_INTERVAL_MS,
-                pollTimeoutMs = ExploreConstants.POLL_TIMEOUT_MS
+                pollTimeoutMs = ExploreConstants.POLL_TIMEOUT_MS,
+                preparedSession = preparedSession
             )
 
             val result = runner.run(
                 config = runConfig,
                 beforeFirstStep = beforeFirstStep
             ) { state ->
+                if (sessionJob !== currentJob) return@run
                 ExploreSessionManager.updateState(state)
                 serviceScope.launch(Dispatchers.Main.immediate) {
-                    renderState(state)
+                    if (sessionJob === currentJob) {
+                        renderState(state)
+                    }
                 }
             }
 
             withContext(NonCancellable + Dispatchers.Main.immediate) {
+                if (sessionJob !== currentJob) {
+                    return@withContext
+                }
                 val uploadNote = if (result.logUploaded) "log uploaded" else "log saved locally"
                 val summary = buildString {
                     if (result.sessionId != null) {
@@ -258,6 +297,7 @@ class ExploreForegroundService : Service() {
                 cleanupAndStopSelf()
             }
         }
+        sessionJob = newJob
     }
 
     private fun stopExploreSession(userRequested: Boolean) {
@@ -296,7 +336,7 @@ class ExploreForegroundService : Service() {
         }
     }
 
-    private fun validatePrerequisites(): String? {
+    private fun validatePrerequisites(requireBridgeFolder: Boolean = true): String? {
         if (!Settings.canDrawOverlays(this)) {
             return "Grant 'Display over other apps' permission first."
         }
@@ -306,7 +346,7 @@ class ExploreForegroundService : Service() {
         if (!authManager.isSignedInWithRequiredScopes()) {
             return "Sign in to Google Drive in the Koala Macro Bar dashboard first."
         }
-        if (prefs.bridgeFolderId.isNullOrBlank()) {
+        if (requireBridgeFolder && prefs.bridgeFolderId.isNullOrBlank()) {
             return "Pick or create the 'Agent Bridge' Drive folder in the dashboard first."
         }
         return null
@@ -402,7 +442,14 @@ class ExploreForegroundService : Service() {
     companion object {
         const val ACTION_START_EXPLORE = "com.koalamacrobar.action.START_EXPLORE"
         const val ACTION_START_ASK_EXPLORE = "com.koalamacrobar.action.START_ASK_EXPLORE"
+        const val ACTION_START_PREPARED_EXPLORE = "com.koalamacrobar.action.START_PREPARED_EXPLORE"
         const val ACTION_STOP_EXPLORE = "com.koalamacrobar.action.STOP_EXPLORE"
+
+        private const val EXTRA_SESSION_FOLDER_ID = "extra_session_folder_id"
+        private const val EXTRA_SESSION_FOLDER_NAME = "extra_session_folder_name"
+        private const val EXTRA_INITIAL_STEP_UPLOADED = "extra_initial_step_uploaded"
+        private const val EXTRA_INITIAL_SCREEN_W = "extra_initial_screen_w"
+        private const val EXTRA_INITIAL_SCREEN_H = "extra_initial_screen_h"
 
         private const val CHANNEL_ID = "koala_macro_bar_explore"
         private const val NOTIFICATION_ID = 1043
@@ -417,6 +464,25 @@ class ExploreForegroundService : Service() {
         fun startAsk(context: Context) {
             val intent = Intent(context, ExploreForegroundService::class.java)
                 .setAction(ACTION_START_ASK_EXPLORE)
+            context.startForegroundService(intent)
+        }
+
+        fun startPreparedSession(
+            context: Context,
+            sessionFolder: DriveFolder,
+            initialStepAlreadyUploaded: Boolean,
+            screenWidth: Int?,
+            screenHeight: Int?
+        ) {
+            val intent = Intent(context, ExploreForegroundService::class.java)
+                .setAction(ACTION_START_PREPARED_EXPLORE)
+                .putExtra(EXTRA_SESSION_FOLDER_ID, sessionFolder.id)
+                .putExtra(EXTRA_SESSION_FOLDER_NAME, sessionFolder.name)
+                .putExtra(EXTRA_INITIAL_STEP_UPLOADED, initialStepAlreadyUploaded)
+            if (screenWidth != null && screenHeight != null) {
+                intent.putExtra(EXTRA_INITIAL_SCREEN_W, screenWidth)
+                intent.putExtra(EXTRA_INITIAL_SCREEN_H, screenHeight)
+            }
             context.startForegroundService(intent)
         }
 

@@ -40,6 +40,22 @@ class ExplorePreferences(context: Context) {
             prefs.edit().putString(KEY_LAST_SESSION_SUMMARY, value).apply()
         }
 
+    /**
+     * Fallback toggle for the old ASK behavior (foregrounding Muse and tapping its composer mic).
+     * Defaults to false so ASK records voice directly in the overlay without switching apps.
+     */
+    var legacyAskOpensMuse: Boolean
+        get() = prefs.getBoolean(KEY_LEGACY_ASK_OPENS_MUSE, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_LEGACY_ASK_OPENS_MUSE, value).apply()
+        }
+
+    var lastVoiceAskSummary: String?
+        get() = prefs.getString(KEY_LAST_VOICE_ASK_SUMMARY, null)?.takeIf { it.isNotBlank() }
+        set(value) {
+            prefs.edit().putString(KEY_LAST_VOICE_ASK_SUMMARY, value).apply()
+        }
+
     fun saveBridgeFolder(folder: DriveFolder) {
         prefs.edit()
             .putString(KEY_BRIDGE_FOLDER_ID, folder.id.trim())
@@ -60,5 +76,7 @@ class ExplorePreferences(context: Context) {
         private const val KEY_BRIDGE_FOLDER_NAME = "bridge_folder_name"
         private const val KEY_INCLUDE_READONLY_SCOPE = "include_readonly_scope"
         private const val KEY_LAST_SESSION_SUMMARY = "last_session_summary"
+        private const val KEY_LEGACY_ASK_OPENS_MUSE = "legacy_ask_opens_muse"
+        private const val KEY_LAST_VOICE_ASK_SUMMARY = "last_voice_ask_summary"
     }
 }
