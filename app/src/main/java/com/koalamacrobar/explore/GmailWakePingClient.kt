@@ -29,7 +29,8 @@ data class EmailWakePingPayload(
     val timestampIso: String,
     val songName: String,
     val exploreSessionId: String? = null,
-    val durationMs: Long? = null
+    val durationMs: Long? = null,
+    val instructionType: String? = null
 )
 
 sealed interface WakePingOutcome {
@@ -141,6 +142,9 @@ object GmailWakePingFormatter {
         appendLine("File Name: ${payload.driveFileName.trim()}")
         appendLine("Timestamp: ${payload.timestampIso.trim()}")
         appendLine("Song Name: ${payload.songName.trim().ifEmpty { "unknown" }}")
+        payload.instructionType?.trim()?.takeIf { it.isNotEmpty() }?.let { type ->
+            appendLine("Instruction Type: $type")
+        }
         payload.exploreSessionId?.trim()?.takeIf { it.isNotEmpty() }?.let { sessionId ->
             appendLine("Explore Session: $sessionId")
         }

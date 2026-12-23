@@ -723,11 +723,56 @@ class InstructionsPadControllerTest {
         override fun maxAmplitude(): Int = if (recording) amplitude else 0
     }
 
+    @Test
+    fun layoutCleanupUploadsWithoutRecordingAndEntersWorking() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val recorder = FakePadRecorder()
+        val uploader = FakePadUploader()
+        val pingPayloads = mutableListOf<EmailWakePingPayload>()
+        val controller = createController(
+            dispatcher = dispatcher,
+            recorder = recorder,
+            uploader = uploader,
+            wakePingSender = object : EmailWakePingSender {
+                override suspend fun sendWakePing(payload: EmailWakePingPayload): WakePingOutcome {
+                    pingPayloads += payload
+                    return WakePingOutcome.Sent("m1", "mark88@muse.ai", 1)
+                }
+            }
+        )
+        controller.startLayoutCleanup()
+        // Working state polls indefinitely; advanceUntilIdle would never return.
+        runCurrent()
+        assertEquals(1, uploader.layoutCleanupCalls)
+        assertEquals(0, recorder.startCount)
+        assertTrue(controller.state.value is InstructionsPadState.Working)
+        assertEquals("layout_cleanup", pingPayloads.single().instructionType)
+        controller.destroy()
+    }
+
     private class FakePadUploader(
         private val outcomes: ArrayDeque<InstructionsPadUploadOutcome> = ArrayDeque()
     ) : InstructionsPadAudioUploader {
         var uploadCalls = 0
+        var layoutCleanupCalls = 0
         var lastInitialState: InstructionsPadUploadState? = null
+
+        override suspend fun uploadLayoutCleanup(
+            initialState: InstructionsPadUploadState,
+            onPhase: (String) -> Unit
+        ): LayoutCleanupUploadOutcome {
+            layoutCleanupCalls++
+            onPhase("Uploading Beat.koala…")
+            return LayoutCleanupUploadOutcome.Success(
+                LayoutCleanupUploadResult(
+                    metadataFileName = "layout-cleanup-20261223-020000.json",
+                    metadataFileId = "meta_1",
+                    handoffSongName = "Beat.koala",
+                    handoffSongFileName = "handoff-x-Beat.koala",
+                    uploadedAtIso = "2026-12-23T02:00:00Z"
+                )
+            )
+        }
 
         override suspend fun upload(
             recording: VoiceAskRecording,

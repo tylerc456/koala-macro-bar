@@ -7,6 +7,8 @@ import com.koalamacrobar.explore.ExploreDriveGateway
 import com.koalamacrobar.explore.VoiceAskRecording
 import com.koalamacrobar.explore.VoiceAskUploader
 import com.koalamacrobar.service.CapturedScreenshot
+import com.koalamacrobar.sync.HandoffCapture
+import com.koalamacrobar.sync.HandoffRecord
 import com.koalamacrobar.sync.InstructionsUploadTarget
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
@@ -125,6 +127,65 @@ class InstructionsPadUploaderTest {
         assertTrue(outcome is InstructionsPadUploadOutcome.Failure)
         assertTrue((outcome as InstructionsPadUploadOutcome.Failure).isAuthError)
         assertTrue(audioFile.exists())
+    }
+
+    @Test
+    fun layoutCleanupUploadsSongAndMetadataWithoutAudio() = runTest {
+        val drive = FakeExploreDrive()
+        val inbox = FakeInboxTarget()
+        val songFile = File(tempFolder.newFolder("handoff"), "My Song.koala").apply {
+            writeBytes(byteArrayOf(1, 2, 3))
+        }
+        val uploader = InstructionsPadUploader(
+            voiceAskUploader = VoiceAskUploader(
+                drive = drive,
+                screenshotCapture = { Result.failure(IllegalStateException("unused")) },
+                tempDir = tempFolder.newFolder("shots_cleanup"),
+                appVersion = "v1.0.0",
+                nowMs = { 1_797_991_800_000L },
+                nowIso = { "2026-12-23T02:10:00Z" },
+                sessionFolderNameFormatter = { "2026-12-23-0210" }
+            ),
+            inboxTarget = inbox,
+            tempDir = tempFolder.newFolder("pad_tmp_cleanup"),
+            deviceName = "Pixel Test",
+            appVersion = "v1.0.0",
+            nowMs = { 1_797_991_800_000L },
+            captureCurrentSong = {
+                HandoffCapture(
+                    HandoffRecord("My Song.koala", "doc1", 1L, "md5", 3L),
+                    songFile
+                )
+            }
+        )
+        val outcome = uploader.uploadLayoutCleanup()
+        assertTrue("Expected Success, got $outcome", outcome is LayoutCleanupUploadOutcome.Success)
+        val result = (outcome as LayoutCleanupUploadOutcome.Success).result
+        assertEquals("My Song.koala", result.handoffSongName)
+        assertEquals("layout-cleanup-20261223-021000.json", result.metadataFileName)
+        assertEquals(1, inbox.uploadedFiles.size)
+        assertTrue(inbox.uploadedFiles.single().endsWith("My Song.koala"))
+        val meta = JSONObject(inbox.uploadedTexts[result.metadataFileName]!!)
+        assertEquals("layout_cleanup", meta.getString("instruction_type"))
+        assertEquals("My Song.koala", meta.getString("publish_back_as"))
+        assertFalse(meta.has("audio_file"))
+        assertEquals(0, drive.createdSessionCount)
+    }
+
+    @Test
+    fun layoutCleanupMetadataSerialization() {
+        val meta = JSONObject(
+            InstructionsPadUploader.serializeLayoutCleanupMetadata(
+                createdAtIso = "2026-12-23T02:10:00Z",
+                uploadedAtIso = "2026-12-23T02:10:00Z",
+                device = "Pixel",
+                appVersion = "v1",
+                handoffSongName = "Beat.koala",
+                handoffSongFile = "handoff-x-Beat.koala"
+            )
+        )
+        assertEquals("layout_cleanup", meta.getString("instruction_type"))
+        assertEquals("Beat.koala", meta.getString("handoff_song_name"))
     }
 
     private fun createUploader(

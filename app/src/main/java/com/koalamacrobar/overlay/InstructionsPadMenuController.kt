@@ -27,6 +27,7 @@ class InstructionsPadMenuController(
     private val onSyncNow: () -> Unit,
     private val onAskVoice: () -> Unit,
     private val onExplore: () -> Unit,
+    private val onLayoutCleanup: () -> Unit = {},
     private val onStop: () -> Unit,
     private val onToggleAutoReload: () -> Unit,
     private val onToggleTransparency: () -> Unit,
@@ -74,6 +75,20 @@ class InstructionsPadMenuController(
         exploreBtn.setOnClickListener {
             dismiss()
             onExplore()
+        }
+
+        val cleanupBtn = view.findViewById<Button>(R.id.btnPadMenuLayoutCleanup)
+        var cleanupArmed = false
+        cleanupBtn.setOnClickListener {
+            if (!cleanupArmed) {
+                cleanupArmed = true
+                cleanupBtn.text = context.getString(R.string.pad_menu_layout_cleanup_confirm)
+                view.findViewById<TextView>(R.id.tvPadMenuSubtitle).text =
+                    context.getString(R.string.pad_menu_layout_cleanup_detail)
+            } else {
+                dismiss()
+                onLayoutCleanup()
+            }
         }
 
         view.findViewById<Button>(R.id.btnPadMenuStop).setOnClickListener {
