@@ -1,9 +1,11 @@
 package com.koalamacrobar.sync
 
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -161,6 +163,125 @@ class KoalaSongSyncerTest {
         assertEquals(SyncOutcome.FAILED, report.items.single().outcome)
         assertTrue(report.items.single().detail.contains("MD5"))
         assertTrue("Koala folder should not be mutated on download error", folder.operations.isEmpty())
+    }
+
+    @Test
+    fun logsAllPhasesInOrderFromAuthToDone() = runTest {
+        val payload = "koala-bytes".toByteArray()
+        val folder = InMemorySongsFolder()
+        val source = InMemorySongSource(mapOf("drv-1" to ("Beat.koala" to payload)))
+        val store = InMemoryRecordStore()
+        val logs = mutableListOf<String>()
+        val syncer = KoalaSongSyncer(
+            folder = folder,
+            source = source,
+            store = store,
+            folderKey = "koala::songs",
+            cacheDir = tempFolder.newFolder(),
+            log = { logs += it }
+        )
+
+        val report = syncer.run()
+        assertNull(report.fatalError)
+        assertTrue("Expected auth phase log in $logs", logs.any { it.startsWith("Auth: checking") })
+        assertTrue("Expected auth OK log in $logs", logs.any { it == "Auth: OK" })
+        assertTrue("Expected Koala folder log in $logs", logs.any { it.startsWith("Koala folder:") })
+        assertTrue("Expected Drive count log in $logs", logs.any { it.contains("1 .koala file(s) found") })
+        assertTrue("Expected Downloading log in $logs", logs.any { it.startsWith("Downloading Beat.koala") })
+        assertTrue("Expected Writing log in $logs", logs.any { it.startsWith("Writing Beat.koala") })
+        assertTrue("Expected outcome log in $logs", logs.any { it.startsWith("downloaded: Beat.koala") })
+        assertTrue("Expected Sync done log in $logs", logs.last().startsWith("Sync done:"))
+    }
+
+    @Test
+    fun timesOutOnHungDriveAuthAndReportsFailure() = runTest {
+        val folder = InMemorySongsFolder()
+        val source = object : KoalaSongSource {
+            override suspend fun checkAuth() {
+                delay(60_000)
+            }
+            override suspend fun listSongs(): List<DriveSongFile> = emptyList()
+            override suspend fun download(file: DriveSongFile, dest: File): Long = 0L
+        }
+        val logs = mutableListOf<String>()
+        val syncer = KoalaSongSyncer(
+            folder = folder,
+            source = source,
+            store = InMemoryRecordStore(),
+            folderKey = "koala::songs",
+            cacheDir = tempFolder.newFolder(),
+            authTimeoutMs = 1_000L,
+            log = { logs += it }
+        )
+
+        val report = syncer.run()
+        assertNotNull(report.fatalError)
+        assertTrue("Expected timeout message, got: ${report.fatalError}", report.fatalError!!.contains("timed out"))
+        assertTrue(logs.any { it.contains("ERROR:") && it.contains("timed out") })
+    }
+
+    @Test
+    fun timesOutOnHungDriveListAndReportsFailure() = runTest {
+        val folder = InMemorySongsFolder()
+        val source = object : KoalaSongSource {
+            override suspend fun listSongs(): List<DriveSongFile> {
+                delay(60_000)
+                return emptyList()
+            }
+            override suspend fun download(file: DriveSongFile, dest: File): Long = 0L
+        }
+        val logs = mutableListOf<String>()
+        val syncer = KoalaSongSyncer(
+            folder = folder,
+            source = source,
+            store = InMemoryRecordStore(),
+            folderKey = "koala::songs",
+            cacheDir = tempFolder.newFolder(),
+            listTimeoutMs = 1_000L,
+            log = { logs += it }
+        )
+
+        val report = syncer.run()
+        assertNotNull(report.fatalError)
+        assertTrue("Expected timeout message, got: ${report.fatalError}", report.fatalError!!.contains("timed out"))
+        assertTrue(logs.any { it.contains("ERROR:") && it.contains("timed out") })
+    }
+
+    @Test
+    fun timesOutOnHungFileDownloadAndContinuesRemainingFiles() = runTest {
+        val goodPayload = "good-song-bytes".toByteArray()
+        val goodMd5 = MessageDigest.getInstance("MD5").digest(goodPayload).joinToString("") { "%02x".format(it) }
+        val folder = InMemorySongsFolder()
+        val source = object : KoalaSongSource {
+            override suspend fun listSongs(): List<DriveSongFile> = listOf(
+                DriveSongFile("drv-slow", "A_Hung.koala", 100L, null, "2026-12-22T12:00:00Z"),
+                DriveSongFile("drv-good", "B_Good.koala", goodPayload.size.toLong(), goodMd5, "2026-12-22T12:00:00Z")
+            )
+            override suspend fun download(file: DriveSongFile, dest: File): Long {
+                if (file.id == "drv-slow") {
+                    delay(120_000)
+                }
+                dest.writeBytes(goodPayload)
+                return goodPayload.size.toLong()
+            }
+        }
+        val store = InMemoryRecordStore()
+        val syncer = KoalaSongSyncer(
+            folder = folder,
+            source = source,
+            store = store,
+            folderKey = "koala::songs",
+            cacheDir = tempFolder.newFolder(),
+            downloadTimeoutMs = 1_000L
+        )
+
+        val report = syncer.run()
+        assertNull(report.fatalError)
+        val byName = report.items.associateBy { it.name }
+        assertEquals(SyncOutcome.FAILED, byName.getValue("A_Hung.koala").outcome)
+        assertTrue(byName.getValue("A_Hung.koala").detail.contains("timed out"))
+        assertEquals(SyncOutcome.DOWNLOADED, byName.getValue("B_Good.koala").outcome)
+        assertEquals(listOf("B_Good.koala"), folder.names())
     }
 
     // ---- Test doubles ------------------------------------------------------------------

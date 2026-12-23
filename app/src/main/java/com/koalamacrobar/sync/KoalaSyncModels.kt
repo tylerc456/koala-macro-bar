@@ -17,6 +17,10 @@ object KoalaSyncConstants {
      * appending an extension such as `.zip` or `.bin` to the display name.
      */
     const val WRITE_MIME_TYPE = "application/octet-stream"
+
+    const val AUTH_TIMEOUT_MS = 30_000L
+    const val LIST_TIMEOUT_MS = 30_000L
+    const val DOWNLOAD_TIMEOUT_MS = 60_000L
 }
 
 /** A child document inside Koala's songs folder, as reported by the DocumentsProvider. */
@@ -71,6 +75,8 @@ data class DriveSongFile(
 )
 
 interface KoalaSongSource {
+    /** Verifies Drive auth token availability before listing. Default no-op for in-memory fakes. */
+    suspend fun checkAuth() {}
     suspend fun listSongs(): List<DriveSongFile>
     /** Downloads [file] into [dest], returning the byte count written. */
     suspend fun download(file: DriveSongFile, dest: File): Long
