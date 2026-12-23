@@ -37,6 +37,8 @@ import com.koalamacrobar.explore.GmailWakePingConstants
 import com.koalamacrobar.explore.GmailWakePingFormatter
 import com.koalamacrobar.explore.GoogleDriveBridgeClient
 import com.koalamacrobar.overlay.FloatingOverlayService
+import com.koalamacrobar.relay.RelayConfig
+import com.koalamacrobar.relay.RelayPreferences
 import com.koalamacrobar.service.MacroAccessibilityService
 import com.koalamacrobar.service.MacroExecutionBridge
 import com.koalamacrobar.sync.HaloBgWriteResult
@@ -107,6 +109,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var legacyAskCheckBox: CheckBox
     private lateinit var exploreApprovalCheckBox: CheckBox
     private lateinit var lockPadToKoalaCheckBox: CheckBox
+    private lateinit var relayEnabledCheckBox: CheckBox
+    private lateinit var relayStatusText: TextView
+    private lateinit var relayUrlEditText: EditText
+    private lateinit var relayTokenEditText: EditText
+    private lateinit var saveRelayButton: Button
+    private lateinit var clearRelayTokenButton: Button
     private lateinit var exploreApprovalStatusText: TextView
     private lateinit var showExploreBannerForPadCheckBox: CheckBox
     private lateinit var emailWakePingEnabledCheckBox: CheckBox
@@ -331,6 +339,12 @@ class MainActivity : AppCompatActivity() {
         legacyAskCheckBox = findViewById(R.id.cbLegacyAskMuse)
         exploreApprovalCheckBox = findViewById(R.id.cbExploreApproval)
         lockPadToKoalaCheckBox = findViewById(R.id.cbLockPadToKoala)
+        relayEnabledCheckBox = findViewById(R.id.cbRelayEnabled)
+        relayStatusText = findViewById(R.id.tvRelayStatus)
+        relayUrlEditText = findViewById(R.id.etRelayUrl)
+        relayTokenEditText = findViewById(R.id.etRelayToken)
+        saveRelayButton = findViewById(R.id.btnSaveRelay)
+        clearRelayTokenButton = findViewById(R.id.btnClearRelayToken)
         exploreApprovalStatusText = findViewById(R.id.tvExploreApprovalStatus)
         showExploreBannerForPadCheckBox = findViewById(R.id.cbShowExploreBannerForPad)
         emailWakePingEnabledCheckBox = findViewById(R.id.cbEmailWakePingEnabled)
@@ -360,6 +374,7 @@ class MainActivity : AppCompatActivity() {
         exploreApprovalCheckBox.isChecked = explorePrefs.approvalPollingEnabled
         lockPadToKoalaCheckBox.isChecked =
             com.koalamacrobar.overlay.InstructionsPadPreferences(this).lockPadToKoala
+        refreshRelayUi()
         exploreApprovalStatusText.text =
             explorePrefs.lastApprovalStatus?.let { "Last approval: $it" } ?: ""
         showExploreBannerForPadCheckBox.isChecked = explorePrefs.showExploreBannerForPadSessions
@@ -536,6 +551,27 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        relayEnabledCheckBox.setOnCheckedChangeListener { _, isChecked ->
+            RelayPreferences(this).enabled = isChecked
+            refreshRelayUi()
+            if (!suppressExploreCheckboxToasts) {
+                Toast.makeText(
+                    this,
+                    if (isChecked) "Relay-first pad upload on (Drive fallback)."
+                    else "Relay off — Drive upload unchanged.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        saveRelayButton.setOnClickListener { handleSaveRelay() }
+        clearRelayTokenButton.setOnClickListener {
+            RelayPreferences(this).clearToken()
+            relayTokenEditText.setText("")
+            refreshRelayUi()
+            Toast.makeText(this, "Relay token cleared.", Toast.LENGTH_SHORT).show()
+        }
+
         exploreApprovalCheckBox.setOnCheckedChangeListener { _, isChecked ->
             explorePrefs.approvalPollingEnabled = isChecked
             Toast.makeText(
@@ -616,6 +652,7 @@ class MainActivity : AppCompatActivity() {
         lockPadToKoalaCheckBox.isChecked =
             com.koalamacrobar.overlay.InstructionsPadPreferences(this).lockPadToKoala
         emailWakePingEnabledCheckBox.isChecked = explorePrefs.emailWakePingEnabled
+        refreshRelayUi()
         if (!wakePingEmailEditText.hasFocus()) {
             wakePingEmailEditText.setText(explorePrefs.wakePingRecipientEmail)
         }
@@ -840,6 +877,46 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun refreshRelayUi() {
+        val relayPrefs = RelayPreferences(this)
+        relayEnabledCheckBox.isChecked = relayPrefs.enabled
+        if (!relayUrlEditText.hasFocus()) {
+            relayUrlEditText.setText(relayPrefs.baseUrl)
+        }
+        relayTokenEditText.hint = if (relayPrefs.hasToken) {
+            "Phone token saved (encrypted) — blank keeps it"
+        } else {
+            "Phone token (stored encrypted)"
+        }
+        relayStatusText.text = when {
+            !relayPrefs.enabled -> "Relay off — Drive upload unchanged."
+            relayPrefs.activeConfig() != null ->
+                "Relay on: ${relayPrefs.baseUrl} (token saved, Drive fallback)."
+            !relayPrefs.hasToken -> "Relay on but no token saved — Drive fallback will be used."
+            else -> "Relay on but URL/token invalid — Drive fallback will be used."
+        }
+    }
+
+    private fun handleSaveRelay() {
+        val relayPrefs = RelayPreferences(this)
+        val url = relayUrlEditText.text.toString().trim()
+            .ifBlank { RelayConfig.DEFAULT_URL }
+        val enteredToken = relayTokenEditText.text.toString().trim()
+        val tokenToValidate = enteredToken.ifBlank { relayPrefs.loadToken().orEmpty() }
+        val error = RelayConfig.validate(url, tokenToValidate)
+        if (error != null) {
+            Toast.makeText(this, error, Toast.LENGTH_LONG).show()
+            return
+        }
+        relayPrefs.baseUrl = url
+        if (enteredToken.isNotBlank()) {
+            relayPrefs.saveToken(enteredToken)
+            relayTokenEditText.setText("")
+        }
+        refreshRelayUi()
+        Toast.makeText(this, "Relay settings saved.", Toast.LENGTH_SHORT).show()
     }
 
     private fun handleSaveWakePingEmail() {

@@ -4,7 +4,10 @@ import com.koalamacrobar.explore.DriveAuthException
 import com.koalamacrobar.explore.VoiceAskConstants
 import com.koalamacrobar.explore.VoiceAskRecording
 import com.koalamacrobar.explore.VoiceAskUploadOutcome
+import com.koalamacrobar.explore.DriveFolder
 import com.koalamacrobar.explore.VoiceAskUploader
+import com.koalamacrobar.relay.RelayBundleUploader
+import com.koalamacrobar.relay.RelayClient
 import com.koalamacrobar.sync.HandoffCapture
 import com.koalamacrobar.sync.InstructionsUploadTarget
 import com.koalamacrobar.sync.KoalaInstructionsUploader
@@ -55,7 +58,13 @@ class InstructionsPadUploader(
     private val appVersion: String = "",
     private val nowMs: () -> Long = System::currentTimeMillis,
     /** Captures Tyler's current Koala song for handoff; null disables / no song found. */
-    private val captureCurrentSong: (suspend () -> HandoffCapture?)? = null
+    private val captureCurrentSong: (suspend () -> HandoffCapture?)? = null,
+    /**
+     * Relay-first transport. Provider returns a client only when the relay toggle is on
+     * and URL/token are usable; null keeps the Drive flow unchanged. Any relay failure
+     * falls back to the Drive upload below.
+     */
+    private val relayUploaderProvider: (() -> RelayBundleUploader?)? = null
 ) : InstructionsPadAudioUploader {
 
     override suspend fun upload(
@@ -75,6 +84,21 @@ class InstructionsPadUploader(
 
         var state = initialState
         tempDir.mkdirs()
+
+        // Relay-first: when enabled, ship one zip bundle (audio + metadata + handoff
+        // song) to the Cloudflare relay and skip Drive entirely. Failure falls through
+        // to the Drive flow below with the local audio untouched.
+        val relay = relayUploaderProvider?.invoke()
+        if (relay != null && state.voiceAskResult == null) {
+            val relayOutcome = runCatching {
+                uploadViaRelay(relay, recording, state, onPhase)
+            }
+            relayOutcome.getOrNull()?.let { return it }
+            relayOutcome.exceptionOrNull()?.let { err ->
+                if (err is CancellationException) throw err
+                onPhase("Relay failed (${err.message ?: err.javaClass.simpleName}); using Drive…")
+            }
+        }
 
         // 1. Upload Explore session bundle (`prompt.m4a`, `ask.json`, `step-001.{jpg,json}`) using
         //    a working copy so VoiceAskUploader's cleanup never deletes the original recording
@@ -235,6 +259,81 @@ class InstructionsPadUploader(
                 uploadedAtIso = uploadedAtIso
             )
         )
+    }
+
+    private suspend fun uploadViaRelay(
+        relay: RelayBundleUploader,
+        recording: VoiceAskRecording,
+        initialState: InstructionsPadUploadState,
+        onPhase: (String) -> Unit
+    ): InstructionsPadUploadOutcome {
+        var state = initialState
+        val uploadEpochMs = nowMs()
+        val uploadedAtIso = KoalaInstructionsUploader.formatIsoUtc(uploadEpochMs)
+        val baseName = state.inboxBaseName
+            ?: "${InstructionsPadConstants.PAD_INBOX_FILE_PREFIX}" +
+                KoalaInstructionsUploader.formatFileTimestamp(uploadEpochMs)
+        val audioFileName = state.inboxAudioFileName ?: "$baseName.m4a"
+        state = state.copy(inboxBaseName = baseName, inboxAudioFileName = audioFileName)
+
+        var handoff: HandoffCapture? = null
+        if (captureCurrentSong != null && !state.handoffSongUploaded) {
+            onPhase("Capturing current song…")
+            handoff = runCatching { captureCurrentSong!!.invoke() }.getOrNull()
+            if (handoff != null) {
+                state = state.copy(
+                    handoffSongName = handoff.record.songName,
+                    handoffSongFileName = "handoff-$baseName-${handoff.record.songName}",
+                    handoffSongUploaded = true
+                )
+            }
+        }
+
+        val metadataJson = serializeInboxMetadata(
+            audioFileName = audioFileName,
+            audioSize = recording.audioFile.length(),
+            audioMd5 = KoalaSongSyncer.md5Hex(recording.audioFile),
+            durationMs = recording.durationMs,
+            createdAtIso = recording.createdAtIso,
+            uploadedAtIso = uploadedAtIso,
+            exploreSessionId = "relay",
+            device = deviceName,
+            appVersion = appVersion,
+            handoffSongName = state.handoffSongName,
+            handoffSongFile = state.handoffSongFileName
+        )
+        val bundleFile = File(tempDir, "$baseName-relay.zip")
+        try {
+            onPhase("Uploading via relay…")
+            RelayClient.buildBundleZip(
+                outFile = bundleFile,
+                audioFile = recording.audioFile,
+                audioEntryName = audioFileName,
+                metadataJson = metadataJson,
+                handoffSongFile = handoff?.baseFile,
+                handoffEntryName = state.handoffSongFileName
+            )
+            val uploaded = relay.uploadBundle(bundleFile, metadataJson)
+            state = state.copy(relayBundleId = uploaded.bundleId)
+            runCatching { recording.audioFile.delete() }
+            return InstructionsPadUploadOutcome.Success(
+                InstructionsPadUploadResult(
+                    voiceAskResult = com.koalamacrobar.explore.VoiceAskUploadResult(
+                        sessionFolder = DriveFolder(uploaded.bundleId, "relay-${uploaded.bundleId.take(8)}"),
+                        screenshotUploaded = false,
+                        screenWidth = null,
+                        screenHeight = null,
+                        audioFileId = null
+                    ),
+                    inboxAudioFileName = audioFileName,
+                    inboxAudioFileId = null,
+                    uploadedAtIso = uploadedAtIso,
+                    relayBundleId = uploaded.bundleId
+                )
+            )
+        } finally {
+            runCatching { bundleFile.delete() }
+        }
     }
 
     /**
