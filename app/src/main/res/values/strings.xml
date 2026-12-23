@@ -2,7 +2,7 @@
 <resources>
     <string name="app_name">Koala Macro Bar</string>
     <string name="accessibility_service_label">Koala Macro Bar Runner</string>
-    <string name="accessibility_service_description">Executes user-triggered tap sequences and user-started Explore Mode screenshots/gestures via AccessibilityService. Does not read window accessibility trees.</string>
+    <string name="accessibility_service_description">Executes user-triggered tap sequences, Explore Mode screenshots/gestures, and optional post-sync Koala song auto-reload via AccessibilityService.</string>
 
     <string name="notification_channel_name">Floating Macro Bar</string>
     <string name="notification_channel_desc">Keeps the always-on-top Koala Macro Bar overlay active.</string>
@@ -57,14 +57,17 @@
     <string name="btn_koala_syncing">Syncing…</string>
     <string name="btn_koala_clear_log">Clear log</string>
     <string name="koala_sync_hint">Pick the &quot;Koala&quot; root in the system picker (side menu), not Internal storage. Pulls .koala files from Agent Bridge into Koala/songs and uploads recorded INSTRUCTIONS pad audio to Agent Bridge/instructions-inbox.</string>
+    <string name="koala_auto_reload_checkbox">Auto-reload updated song in Koala after sync (only when Koala is foreground; long-press pill SYNC to force)</string>
 
     <string name="pill_btn_sync">SYNC</string>
     <string name="pill_btn_syncing">SYNC…</string>
-    <string name="cd_pill_sync">Sync Koala songs from Google Drive</string>
+    <string name="cd_pill_sync">Sync Koala songs from Google Drive (long-press to force reload in Koala)</string>
     <string name="sync_overlay_title_syncing">Koala Sync</string>
     <string name="sync_overlay_title_done">Koala Sync</string>
     <string name="sync_overlay_title_partial">Koala Sync (Partial)</string>
     <string name="sync_overlay_title_failed">Sync Failed</string>
+    <string name="sync_overlay_title_reload_confirm">Save or Discard in Koala</string>
+    <string name="sync_overlay_title_reload_failed">Reload Failed</string>
     <string name="sync_overlay_tap_log_hint">Tap for full log</string>
     <string name="sync_overlay_open_macro_bar">Open Macro Bar</string>
     <string name="cd_sync_overlay_dismiss">Dismiss sync status</string>

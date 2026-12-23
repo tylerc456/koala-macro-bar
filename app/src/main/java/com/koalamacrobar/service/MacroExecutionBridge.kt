@@ -4,6 +4,8 @@ import com.koalamacrobar.data.MacroConfig
 import com.koalamacrobar.data.MacroDefinition
 import com.koalamacrobar.explore.ExploreConstants
 import com.koalamacrobar.explore.ExploreGlobalAction
+import com.koalamacrobar.sync.UiBounds
+import com.koalamacrobar.sync.UiTreeSnapshot
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -55,6 +57,18 @@ object MacroExecutionBridge {
     }
 
     fun isConnected(): Boolean = serviceRef?.get() != null
+
+    fun isKoalaForeground(): Boolean = serviceRef?.get()?.isKoalaForeground() == true
+
+    suspend fun captureKoalaUiSnapshot(screenWidth: Int, screenHeight: Int): UiTreeSnapshot? {
+        val service = serviceRef?.get() ?: return null
+        return service.captureKoalaUiSnapshot(screenWidth, screenHeight)
+    }
+
+    suspend fun scrollKoalaForward(targetBounds: UiBounds?): Boolean {
+        val service = serviceRef?.get() ?: return false
+        return service.scrollKoalaForward(targetBounds)
+    }
 
     fun runMacro(macro: MacroDefinition, config: MacroConfig): Result<Unit> {
         val service = serviceRef?.get()

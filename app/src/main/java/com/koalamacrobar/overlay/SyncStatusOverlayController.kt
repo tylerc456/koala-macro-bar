@@ -43,9 +43,14 @@ class SyncStatusOverlayController(
     val isShowing: Boolean
         get() = rootView != null
 
+    fun setTemporarilyHidden(hidden: Boolean) {
+        rootView?.visibility = if (hidden) View.GONE else View.VISIBLE
+    }
+
     fun showSyncing(detail: String) {
         cancelAutoDismiss()
         ensureAttached()
+        rootView?.visibility = View.VISIBLE
         rootView?.setBackgroundResource(R.drawable.bg_sync_banner)
         statusDot?.setBackgroundResource(R.drawable.bg_status_dot_sync)
         titleView?.text = context.getString(R.string.sync_overlay_title_syncing)
@@ -64,6 +69,7 @@ class SyncStatusOverlayController(
     ) {
         cancelAutoDismiss()
         ensureAttached()
+        rootView?.visibility = View.VISIBLE
         rootView?.setBackgroundResource(
             if (hasItemFailures) R.drawable.bg_sync_banner_warn else R.drawable.bg_sync_banner_ok
         )
@@ -119,6 +125,40 @@ class SyncStatusOverlayController(
         )
     }
 
+    fun showReloadFailed(
+        message: String,
+        onTapOpenLog: () -> Unit
+    ) {
+        showActionableWarning(
+            title = context.getString(R.string.sync_overlay_title_reload_failed),
+            message = message,
+            onOpenMacroBar = onTapOpenLog,
+            dismissMs = ERROR_DISMISS_MS
+        )
+    }
+
+    fun showReloadConfirmation(
+        message: String,
+        onTapOpenLog: () -> Unit
+    ) {
+        cancelAutoDismiss()
+        ensureAttached()
+        rootView?.visibility = View.VISIBLE
+        rootView?.setBackgroundResource(R.drawable.bg_sync_banner_warn)
+        statusDot?.setBackgroundResource(R.drawable.bg_status_dot_warn)
+        titleView?.text = context.getString(R.string.sync_overlay_title_reload_confirm)
+        messageView?.text = message
+        hintView?.visibility = View.VISIBLE
+        dismissButton?.visibility = View.VISIBLE
+        actionButton?.visibility = View.GONE
+        textArea?.isClickable = true
+        textArea?.setOnClickListener {
+            dismiss()
+            onTapOpenLog()
+        }
+        scheduleAutoDismiss(CONFIRM_DISMISS_MS)
+    }
+
     fun dismiss() {
         cancelAutoDismiss()
         rootView?.let { view ->
@@ -138,10 +178,12 @@ class SyncStatusOverlayController(
     private fun showActionableWarning(
         title: String,
         message: String,
-        onOpenMacroBar: () -> Unit
+        onOpenMacroBar: () -> Unit,
+        dismissMs: Long = ERROR_DISMISS_MS
     ) {
         cancelAutoDismiss()
         ensureAttached()
+        rootView?.visibility = View.VISIBLE
         rootView?.setBackgroundResource(R.drawable.bg_sync_banner_warn)
         statusDot?.setBackgroundResource(R.drawable.bg_status_dot_off)
         titleView?.text = title
@@ -159,7 +201,7 @@ class SyncStatusOverlayController(
             dismiss()
             onOpenMacroBar()
         }
-        scheduleAutoDismiss(ERROR_DISMISS_MS)
+        scheduleAutoDismiss(dismissMs)
     }
 
     @SuppressLint("InflateParams")
@@ -228,5 +270,6 @@ class SyncStatusOverlayController(
     companion object {
         const val SUCCESS_DISMISS_MS = 5_000L
         const val ERROR_DISMISS_MS = 8_000L
+        const val CONFIRM_DISMISS_MS = 15_000L
     }
 }

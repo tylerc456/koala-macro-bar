@@ -5,11 +5,18 @@ import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Path
+import android.graphics.Rect
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.koalamacrobar.data.ResolvedStep
 import com.koalamacrobar.explore.ExploreConstants
 import com.koalamacrobar.explore.ExploreGlobalAction
+import com.koalamacrobar.sync.KoalaReloadConstants
+import com.koalamacrobar.sync.UiBounds
+import com.koalamacrobar.sync.UiNodeSnapshot
+import com.koalamacrobar.sync.UiTreeSnapshot
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -40,13 +47,25 @@ class MacroAccessibilityService : AccessibilityService() {
     private var activeMacroName: String? = null
     private val stopRequested = AtomicBoolean(false)
 
+    @Volatile
+    private var lastForegroundAppPackage: String? = null
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         MacroExecutionBridge.attach(this)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Gesture-only service; no screen content scraping required.
+        if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        val pkg = event.packageName?.toString()?.takeIf { it.isNotBlank() } ?: return
+        if (pkg == "com.android.systemui") return
+        // Ignore our own non-focusable overlay views so showing the sync banner doesn't
+        // overwrite the foreground app (e.g. Koala) tracked underneath.
+        if (pkg == packageName) {
+            val cls = event.className?.toString().orEmpty()
+            if (!cls.contains("Activity", ignoreCase = true)) return
+        }
+        lastForegroundAppPackage = pkg
     }
 
     override fun onInterrupt() {
@@ -220,6 +239,166 @@ class MacroAccessibilityService : AccessibilityService() {
             performGlobalAction(systemAction)
         }
 
+    fun isKoalaForeground(): Boolean {
+        val appWindows = runCatching { windows.orEmpty() }
+            .getOrDefault(emptyList())
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            .mapNotNull { window ->
+                val pkg = runCatching { window.root?.packageName?.toString() }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: return@mapNotNull null
+                Triple(window, pkg, window.layer)
+            }
+
+        if (appWindows.isNotEmpty()) {
+            val focusedOrActive = appWindows.filter { (w, _, _) -> w.isFocused || w.isActive }
+            val candidates = focusedOrActive.ifEmpty { appWindows }
+            val topPkg = candidates.maxByOrNull { (_, _, layer) -> layer }?.second
+            if (topPkg != null) {
+                return KoalaReloadConstants.isKoalaPackage(topPkg)
+            }
+        }
+
+        val activePkg = runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull()
+            ?.takeIf { it.isNotBlank() && it != "com.android.systemui" }
+        if (activePkg != null) {
+            return KoalaReloadConstants.isKoalaPackage(activePkg)
+        }
+
+        return KoalaReloadConstants.isKoalaPackage(lastForegroundAppPackage)
+    }
+
+    suspend fun captureKoalaUiSnapshot(screenWidth: Int, screenHeight: Int): UiTreeSnapshot? =
+        withContext(Dispatchers.Main.immediate) {
+            if (!isKoalaForeground()) return@withContext null
+
+            val koalaRoots = findKoalaRoots()
+            if (koalaRoots.isEmpty()) {
+                return@withContext UiTreeSnapshot(
+                    packageName = KoalaReloadConstants.KOALA_PACKAGE_NAME,
+                    nodes = emptyList(),
+                    screenWidth = screenWidth,
+                    screenHeight = screenHeight
+                )
+            }
+
+            val nodes = ArrayList<UiNodeSnapshot>(64)
+            var visited = 0
+            val rect = Rect()
+
+            fun visit(node: AccessibilityNodeInfo, depth: Int) {
+                if (visited >= MAX_UI_TREE_NODES || depth > MAX_UI_TREE_DEPTH) return
+                visited++
+
+                if (node.isVisibleToUser) {
+                    val text = node.text?.toString()?.takeIf { it.isNotBlank() }
+                    val desc = node.contentDescription?.toString()?.takeIf { it.isNotBlank() }
+                    val scrollable = node.isScrollable
+                    if (text != null || desc != null || scrollable) {
+                        node.getBoundsInScreen(rect)
+                        nodes += UiNodeSnapshot(
+                            text = text,
+                            contentDescription = desc,
+                            className = node.className?.toString(),
+                            viewIdResourceName = node.viewIdResourceName,
+                            bounds = UiBounds(rect.left, rect.top, rect.right, rect.bottom),
+                            isClickable = node.isClickable,
+                            isScrollable = scrollable
+                        )
+                    }
+                }
+
+                val childCount = node.childCount
+                for (i in 0 until childCount) {
+                    if (visited >= MAX_UI_TREE_NODES) break
+                    val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                    visit(child, depth + 1)
+                }
+            }
+
+            var pkgName = KoalaReloadConstants.KOALA_PACKAGE_NAME
+            for (root in koalaRoots) {
+                root.packageName?.toString()?.takeIf { it.isNotBlank() }?.let { pkgName = it }
+                visit(root, 0)
+            }
+
+            UiTreeSnapshot(
+                packageName = pkgName,
+                nodes = nodes,
+                screenWidth = screenWidth,
+                screenHeight = screenHeight
+            )
+        }
+
+    suspend fun scrollKoalaForward(targetBounds: UiBounds?): Boolean =
+        withContext(Dispatchers.Main.immediate) {
+            if (!isKoalaForeground()) return@withContext false
+            val roots = findKoalaRoots()
+            if (roots.isEmpty()) return@withContext false
+
+            val rect = Rect()
+            var exactMatch: AccessibilityNodeInfo? = null
+            var largestScrollable: AccessibilityNodeInfo? = null
+            var largestArea = -1L
+            var visited = 0
+
+            fun search(node: AccessibilityNodeInfo, depth: Int) {
+                if (visited >= MAX_UI_TREE_NODES || depth > MAX_UI_TREE_DEPTH) return
+                visited++
+                if (node.isVisibleToUser && node.isScrollable) {
+                    node.getBoundsInScreen(rect)
+                    if (targetBounds != null &&
+                        rect.left == targetBounds.left &&
+                        rect.top == targetBounds.top &&
+                        rect.right == targetBounds.right &&
+                        rect.bottom == targetBounds.bottom
+                    ) {
+                        exactMatch = node
+                    }
+                    val area = rect.width().toLong().coerceAtLeast(0L) *
+                        rect.height().toLong().coerceAtLeast(0L)
+                    if (area > largestArea) {
+                        largestArea = area
+                        largestScrollable = node
+                    }
+                }
+                for (i in 0 until node.childCount) {
+                    if (exactMatch != null || visited >= MAX_UI_TREE_NODES) break
+                    val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                    search(child, depth + 1)
+                }
+            }
+
+            for (root in roots) {
+                search(root, 0)
+                if (exactMatch != null) break
+            }
+
+            val target = exactMatch ?: largestScrollable ?: return@withContext false
+            runCatching { target.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) }
+                .getOrDefault(false)
+        }
+
+    private fun findKoalaRoots(): List<AccessibilityNodeInfo> {
+        val windowRoots = runCatching { windows.orEmpty() }
+            .getOrDefault(emptyList())
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            .sortedByDescending { it.layer }
+            .mapNotNull { window ->
+                val root = runCatching { window.root }.getOrNull() ?: return@mapNotNull null
+                val pkg = root.packageName?.toString()
+                if (KoalaReloadConstants.isKoalaPackage(pkg)) root else null
+            }
+
+        if (windowRoots.isNotEmpty()) return windowRoots
+
+        val activeRoot = runCatching { rootInActiveWindow }.getOrNull()
+        if (activeRoot != null && KoalaReloadConstants.isKoalaPackage(activeRoot.packageName?.toString())) {
+            return listOf(activeRoot)
+        }
+        return emptyList()
+    }
+
     private sealed interface ScreenshotAttempt {
         data class Success(val captured: CapturedScreenshot) : ScreenshotAttempt
         data object RateLimited : ScreenshotAttempt
@@ -389,5 +568,7 @@ class MacroAccessibilityService : AccessibilityService() {
     companion object {
         private const val SCREENSHOT_MAX_ATTEMPTS = 3
         private const val SCREENSHOT_RETRY_DELAY_MS = 1100L
+        private const val MAX_UI_TREE_NODES = 500
+        private const val MAX_UI_TREE_DEPTH = 30
     }
 }

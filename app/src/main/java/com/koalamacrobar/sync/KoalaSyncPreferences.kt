@@ -126,6 +126,16 @@ class KoalaSyncPreferences(context: Context) : SyncRecordStore, InstructionUploa
             prefs.edit().putString(KEY_LAST_SYNC_SUMMARY, value).apply()
         }
 
+    /**
+     * Auto-reload updated song in Koala after sync completes.
+     * Defaults ON (only triggers when Koala is foreground; OFF otherwise).
+     */
+    var autoReloadAfterSync: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_RELOAD_AFTER_SYNC, DEFAULT_AUTO_RELOAD_AFTER_SYNC)
+        set(value) {
+            prefs.edit().putBoolean(KEY_AUTO_RELOAD_AFTER_SYNC, value).apply()
+        }
+
     // ---- SyncRecordStore ---------------------------------------------------------------
 
     override fun records(folderKey: String): List<SyncedSongRecord> = synchronized(lock) {
@@ -217,10 +227,12 @@ class KoalaSyncPreferences(context: Context) : SyncRecordStore, InstructionUploa
         private const val KEY_PROBE_AT = "probe_at"
         private const val KEY_LAST_SYNC_AT = "last_sync_at"
         private const val KEY_LAST_SYNC_SUMMARY = "last_sync_summary"
+        private const val KEY_AUTO_RELOAD_AFTER_SYNC = "auto_reload_after_sync"
         private const val KEY_RECORDS = "synced_records"
         private const val KEY_INSTRUCTION_RECORDS = "instruction_records"
         private const val KEY_PENDING = "pending_partials"
         private const val KEY_LOG = "log_lines"
+        const val DEFAULT_AUTO_RELOAD_AFTER_SYNC = true
         const val MAX_LOG_LINES = 150
     }
 }

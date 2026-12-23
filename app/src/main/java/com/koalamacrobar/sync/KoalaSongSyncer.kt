@@ -268,9 +268,10 @@ class KoalaSongSyncer(
                 else -> "new"
             }
             return SyncItemResult(
-                drive.name,
-                if (existing != null) SyncOutcome.REPLACED else SyncOutcome.DOWNLOADED,
-                (listOf("$base, ${formatBytes(expectedSize)}") + notes).joinToString("; ")
+                name = drive.name,
+                outcome = if (existing != null) SyncOutcome.REPLACED else SyncOutcome.DOWNLOADED,
+                detail = (listOf("$base, ${formatBytes(expectedSize)}") + notes).joinToString("; "),
+                driveModifiedTime = drive.modifiedTime
             )
         } catch (e: CancellationException) {
             throw e
