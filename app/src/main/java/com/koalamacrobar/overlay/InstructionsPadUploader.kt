@@ -154,7 +154,7 @@ class InstructionsPadUploader(
                 var handoff: HandoffCapture? = null
                 if (captureCurrentSong != null && !state.handoffSongUploaded) {
                     onPhase("Capturing current song…")
-                    handoff = runCatching { captureCurrentSong.invoke() }.getOrNull()
+                    handoff = runCatching { captureCurrentSong!!.invoke() }.getOrNull()
                     if (handoff != null) {
                         val songFileName = "handoff-$baseName-${handoff.record.songName}"
                         onPhase("Uploading ${handoff.record.songName}…")
@@ -239,7 +239,9 @@ class InstructionsPadUploader(
             uploadedAtIso: String,
             exploreSessionId: String,
             device: String,
-            appVersion: String
+            appVersion: String,
+            handoffSongName: String? = null,
+            handoffSongFile: String? = null
         ): String = JSONObject().apply {
             put("source", "instructions_pad")
             put("upload_kind", "m4a")
