@@ -71,6 +71,8 @@ class InstructionsPadController(
     private val onStillWorkingFeedback: () -> Unit = {},
     private val onStatusLog: (String) -> Unit = {},
     private val wakePingSender: EmailWakePingSender? = null,
+    /** Relay result poll: true when Mark POSTed a result for this bundle id. */
+    private val relayResultChecker: (suspend (String) -> Boolean)? = null,
     private val getActiveSongName: () -> String? = { null },
     private val onWakePingLog: (String) -> Unit = {},
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -96,6 +98,7 @@ class InstructionsPadController(
     private var lastReadyCheckMs: Long = 0L
     private var workingBaseline: Map<String, DriveSongFingerprint>? = null
     private var workingSessionId: String? = null
+    private var workingRelayBundleId: String? = null
     private var resumeRecordingAfterMicPermission: Boolean = false
 
     fun pendingAudioFile(): File = File(storageDir, VoiceAskConstants.PROMPT_AUDIO_FILE_NAME)
@@ -239,6 +242,7 @@ class InstructionsPadController(
         onStopExplorePolling()
         workingBaseline = null
         workingSessionId = null
+        workingRelayBundleId = null
         lastReadyCheckMs = 0L
         resumeRecordingAfterMicPermission = false
         runCatching { pendingAudioFile().delete() }
@@ -256,6 +260,7 @@ class InstructionsPadController(
         onReleaseMicForeground()
         workingBaseline = null
         workingSessionId = null
+        workingRelayBundleId = null
         _state.value = InstructionsPadState.Idle
     }
 
@@ -576,15 +581,18 @@ class InstructionsPadController(
                         }
                         workingBaseline = baselineFiles?.let { DriveReadyDetector.snapshot(it) }
                         workingSessionId = sessionId
+                        workingRelayBundleId = result.relayBundleId
                         lastReadyCheckMs = nowMs()
 
-                        onStartExplorePolling(result.voiceAskResult)
+                        if (result.relayBundleId == null) {
+                            onStartExplorePolling(result.voiceAskResult)
+                        }
                         enterWorkingState(sessionId)
 
                         // Fire-and-forget email wake ping so Mark wakes immediately instead of
                         // waiting for 1-minute Drive polling. Failure surfaces in pad error state
                         // while the upload and Working polling still count.
-                        if (wakePingSender != null) {
+                        if (wakePingSender != null && result.relayBundleId == null) {
                             val pingPayload = EmailWakePingPayload(
                                 driveFileId = result.inboxAudioFileId
                                     ?: result.voiceAskResult.audioFileId
@@ -643,7 +651,13 @@ class InstructionsPadController(
         workingPollJob?.cancel()
         workingPollJob = scope.launch {
             while (isWaitingForMark()) {
-                sleepFn(pollIntervalMs)
+                sleepFn(
+                    if (workingRelayBundleId != null && relayResultChecker != null) {
+                        InstructionsPadConstants.RELAY_POLL_INTERVAL_MS
+                    } else {
+                        pollIntervalMs
+                    }
+                )
                 if (!isWaitingForMark()) break
                 performReadyCheckOnce(fromUserTap = false)
             }
@@ -726,6 +740,36 @@ class InstructionsPadController(
             _state.value = initialWorking.copy(checkingNow = true)
         }
 
+        // Relay bundles poll the Worker result route (404 = still working).
+        // READY tap then reuses the existing Drive sync + three-way merge + reload,
+        // which Mark's listener publishes alongside the relay result.
+        val relayBundleId = workingRelayBundleId
+        if (relayBundleId != null && relayResultChecker != null && !fromUserTap) {
+            val relayReady = try {
+                withContext(ioDispatcher) { relayResultChecker.invoke(relayBundleId) }
+            } catch (e: CancellationException) {
+                isCheckingReadyNow = false
+                throw e
+            } catch (t: Throwable) {
+                onStatusLog("Pad relay ready-poll skipped (${t.message ?: t.javaClass.simpleName})")
+                false
+            }
+            isCheckingReadyNow = false
+            lastReadyCheckMs = nowMs()
+            if (!isWaitingForMark()) return
+            if (relayReady) {
+                workingPollJob?.cancel()
+                workingPollJob = null
+                onStatusLog("Pad READY: relay result posted for bundle $relayBundleId")
+                _state.value = InstructionsPadState.Ready(changedSongNames = emptyList())
+            } else {
+                (_state.value as? InstructionsPadState.Working)?.let { working ->
+                    _state.value = working.copy(checkingNow = false, lastCheckAtMs = lastReadyCheckMs)
+                }
+            }
+            return
+        }
+
         val result = try {
             withContext(ioDispatcher) { listDriveSongs() }
         } catch (e: CancellationException) {
@@ -804,12 +848,14 @@ class InstructionsPadController(
                 is PadReadySyncOutcome.Succeeded -> {
                     workingBaseline = null
                     workingSessionId = null
+                    workingRelayBundleId = null
                     onStatusLog("Pad ready sync+reload complete: ${outcome.summary}")
                     _state.value = InstructionsPadState.Idle
                 }
                 is PadReadySyncOutcome.NeedsUserConfirmation -> {
                     workingBaseline = null
                     workingSessionId = null
+                    workingRelayBundleId = null
                     onStatusLog("Pad reload awaiting user confirmation: ${outcome.detail}")
                     _state.value = InstructionsPadState.Idle
                 }

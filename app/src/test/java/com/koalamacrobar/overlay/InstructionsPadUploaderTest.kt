@@ -6,6 +6,8 @@ import com.koalamacrobar.explore.DriveFolder
 import com.koalamacrobar.explore.ExploreDriveGateway
 import com.koalamacrobar.explore.VoiceAskRecording
 import com.koalamacrobar.explore.VoiceAskUploader
+import com.koalamacrobar.relay.RelayBundleUploader
+import com.koalamacrobar.relay.RelayUploadResult
 import com.koalamacrobar.service.CapturedScreenshot
 import com.koalamacrobar.sync.HandoffCapture
 import com.koalamacrobar.sync.HandoffRecord
@@ -130,6 +132,60 @@ class InstructionsPadUploaderTest {
     }
 
     @Test
+    fun relaySuccessSkipsDriveAndReturnsBundleId() = runTest {
+        val audioFile = File(tempFolder.newFolder("rec_relay"), "prompt.m4a").apply {
+            writeBytes(byteArrayOf(1, 2, 3))
+        }
+        val drive = FakeExploreDrive()
+        val inbox = FakeInboxTarget()
+        val relay = FakeRelay()
+        val outcome = createUploader(drive, inbox, relay).upload(
+            recording = VoiceAskRecording(audioFile, 3_000L, "2026-12-23T02:10:00Z"),
+            bridgeFolderId = "bridge_1"
+        )
+        assertTrue(outcome is InstructionsPadUploadOutcome.Success)
+        val result = (outcome as InstructionsPadUploadOutcome.Success).result
+        assertEquals("relay-bundle-1", result.relayBundleId)
+        assertEquals(1, relay.uploadCount)
+        assertEquals(0, drive.createdSessionCount)
+        assertTrue(inbox.uploadedFiles.isEmpty())
+        assertFalse(audioFile.exists())
+    }
+
+    @Test
+    fun relayFailureFallsBackToDrive() = runTest {
+        val audioFile = File(tempFolder.newFolder("rec_relay_fb"), "prompt.m4a").apply {
+            writeBytes(byteArrayOf(4, 5, 6))
+        }
+        val drive = FakeExploreDrive()
+        val inbox = FakeInboxTarget()
+        val relay = FakeRelay(fail = true)
+        val outcome = createUploader(drive, inbox, relay).upload(
+            recording = VoiceAskRecording(audioFile, 3_000L, "2026-12-23T02:10:00Z"),
+            bridgeFolderId = "bridge_1"
+        )
+        assertTrue(outcome is InstructionsPadUploadOutcome.Success)
+        val result = (outcome as InstructionsPadUploadOutcome.Success).result
+        assertEquals(null, result.relayBundleId)
+        assertEquals(1, relay.uploadCount)
+        assertEquals(1, drive.createdSessionCount)
+        assertEquals(1, inbox.uploadedFiles.size)
+        assertFalse(audioFile.exists())
+    }
+
+    private class FakeRelay(private val fail: Boolean = false) : RelayBundleUploader {
+        var uploadCount = 0
+        override suspend fun uploadBundle(bundleFile: File, metadataJson: String): RelayUploadResult {
+            uploadCount++
+            if (fail) throw IOException("Simulated relay outage")
+            assertTrue(bundleFile.exists() && bundleFile.length() > 0L)
+            return RelayUploadResult("relay-bundle-1", bundleFile.length())
+        }
+
+        override suspend fun isResultReady(bundleId: String): Boolean = false
+    }
+
+    @Test
     fun layoutCleanupUploadsSongAndMetadataWithoutAudio() = runTest {
         val drive = FakeExploreDrive()
         val inbox = FakeInboxTarget()
@@ -190,7 +246,8 @@ class InstructionsPadUploaderTest {
 
     private fun createUploader(
         drive: FakeExploreDrive,
-        inbox: FakeInboxTarget
+        inbox: FakeInboxTarget,
+        relay: RelayBundleUploader? = null
     ): InstructionsPadUploader {
         // 2026-12-23T02:10:00Z in epoch ms
         val fixedEpochMs = 1_798_013_400_000L - 6 * 3_600_000L
@@ -213,7 +270,8 @@ class InstructionsPadUploaderTest {
             tempDir = tempFolder.newFolder("pad_tmp_${System.nanoTime()}"),
             deviceName = "Pixel Test",
             appVersion = "v1.0.0",
-            nowMs = { 1_797_991_800_000L } // 2026-12-23T02:10:00Z
+            nowMs = { 1_797_991_800_000L }, // 2026-12-23T02:10:00Z
+            relayUploaderProvider = relay?.let { { it } }
         )
     }
 

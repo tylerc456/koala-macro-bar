@@ -54,6 +54,8 @@ import com.koalamacrobar.explore.GoogleGmailWakePingClient
 import com.koalamacrobar.explore.VoiceAskCoordinator
 import com.koalamacrobar.explore.VoiceAskJsonCodec
 import com.koalamacrobar.explore.VoiceAskUploader
+import com.koalamacrobar.relay.RelayClient
+import com.koalamacrobar.relay.RelayPreferences
 import com.koalamacrobar.service.AccessibilityKoalaUiDriver
 import com.koalamacrobar.service.MacroExecutionBridge
 import com.koalamacrobar.service.MacroRunState
@@ -449,13 +451,18 @@ class FloatingOverlayService : Service() {
             bridgeFolderId = KoalaSyncConstants.AGENT_BRIDGE_FOLDER_ID,
             inboxFolderName = KoalaSyncConstants.INSTRUCTIONS_INBOX_FOLDER_NAME
         )
+        val relayPrefs = RelayPreferences(this)
+        val relayClient = RelayClient(configProvider = { relayPrefs.activeConfig() })
         val padUploader = InstructionsPadUploader(
             voiceAskUploader = voiceAskUploader,
             inboxTarget = inboxTarget,
             tempDir = File(cacheDir, "pad_instructions_upload"),
             deviceName = buildDeviceLabel(),
             appVersion = appVersion,
-            captureCurrentSong = { captureCurrentSongForHandoff() }
+            captureCurrentSong = { captureCurrentSongForHandoff() },
+            relayUploaderProvider = {
+                if (relayPrefs.activeConfig() != null) relayClient else null
+            }
         )
         val songSource = DriveKoalaSongSource(
             driveClient = padDriveClient,
@@ -550,6 +557,7 @@ class FloatingOverlayService : Service() {
                 KoalaSyncManager.appendLog(this, summary)
             },
             wakePingSender = wakePingClient,
+            relayResultChecker = { bundleId -> relayClient.isResultReady(bundleId) },
             getActiveSongName = { resolveActiveKoalaSongName() },
             onWakePingLog = { summary ->
                 explorePrefs.lastWakePingSummary = summary
