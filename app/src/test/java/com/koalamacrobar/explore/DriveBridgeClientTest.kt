@@ -57,4 +57,38 @@ class DriveBridgeClientTest {
         assertEquals(15_000L, policy.computeDelayMs(attempt = 1, retryAfterSeconds = 15L))
         assertEquals(60_000L, policy.computeDelayMs(attempt = 1, retryAfterSeconds = 120L))
     }
+
+    @Test
+    fun parseFileListPageDecodesMetadataAndNextPageToken() {
+        val json = """
+            {
+              "nextPageToken": "tok-2",
+              "files": [
+                {
+                  "id": "f1",
+                  "name": "MarkVMLofi.koala",
+                  "mimeType": "application/octet-stream",
+                  "size": "48120",
+                  "md5Checksum": "abcdef012345",
+                  "modifiedTime": "2026-12-22T18:00:00.000Z"
+                },
+                {
+                  "id": "f2",
+                  "name": "notes.txt"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val (files, next) = GoogleDriveBridgeClient.parseFileListPage(json)
+        assertEquals("tok-2", next)
+        assertEquals(2, files.size)
+        assertEquals("f1", files[0].id)
+        assertEquals("MarkVMLofi.koala", files[0].name)
+        assertEquals(48120L, files[0].size)
+        assertEquals("abcdef012345", files[0].md5Checksum)
+        assertEquals("2026-12-22T18:00:00.000Z", files[0].modifiedTime)
+        assertEquals(null, files[1].size)
+        assertEquals(null, files[1].md5Checksum)
+    }
 }

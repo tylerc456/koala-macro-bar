@@ -31,4 +31,13 @@
     <string name="btn_update_downloading">Downloading…</string>
     <string name="update_status_idle">Tap UPDATE to check GitHub Releases for a newer build.</string>
     <string name="toast_already_latest">Already on latest build</string>
+
+    <string name="btn_koala_grant">Grant Koala folder</string>
+    <string name="btn_koala_reset_grant">Reset grant</string>
+    <string name="btn_koala_test_write">Test write</string>
+    <string name="btn_koala_testing">Testing…</string>
+    <string name="btn_koala_sync_now">Sync songs now</string>
+    <string name="btn_koala_syncing">Syncing…</string>
+    <string name="btn_koala_clear_log">Clear log</string>
+    <string name="koala_sync_hint">Pick the &quot;Koala&quot; root in the system picker (side menu), not Internal storage. Pulls .koala files from Agent Bridge into Koala/songs.</string>
 </resources>

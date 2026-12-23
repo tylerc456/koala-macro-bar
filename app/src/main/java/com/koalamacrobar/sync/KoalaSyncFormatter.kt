@@ -1,0 +1,72 @@
+package com.koalamacrobar.sync
+
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+
+/** Formats a [SyncReport] into a plain summary suitable for on-screen display and screenshots. */
+object KoalaSyncFormatter {
+
+    fun formatTimestamp(epochMs: Long, timeZone: TimeZone = TimeZone.getDefault()): String {
+        if (epochMs <= 0L) return "Never"
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        fmt.timeZone = timeZone
+        return fmt.format(Date(epochMs))
+    }
+
+    fun formatReport(
+        report: SyncReport,
+        readOnlyScopeEnabled: Boolean = true,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): String = buildString {
+        append("Last sync: ").append(formatTimestamp(report.finishedAtMs, timeZone)).append('\n')
+
+        if (report.fatalError != null) {
+            append("Sync failed: ").append(report.fatalError)
+            return@buildString
+        }
+
+        val downloaded = report.named(SyncOutcome.DOWNLOADED)
+        val replaced = report.named(SyncOutcome.REPLACED)
+        val alreadySynced = report.named(SyncOutcome.ALREADY_SYNCED)
+        val skipped = report.named(SyncOutcome.SKIPPED)
+        val failed = report.named(SyncOutcome.FAILED)
+
+        append("Summary: ")
+        append("${downloaded.size} downloaded, ")
+        append("${replaced.size} replaced, ")
+        append("${alreadySynced.size} already synced, ")
+        append("${skipped.size} skipped, ")
+        append("${failed.size} failed")
+
+        if (report.driveFileCount == 0 && report.items.isEmpty()) {
+            append("\nNo .koala files found in Agent Bridge.")
+            if (!readOnlyScopeEnabled) {
+                append("\nNote: 'drive.readonly' is unchecked above; enable it and re-sign-in to see files uploaded by Mark.")
+            }
+            return@buildString
+        }
+
+        if (downloaded.isNotEmpty()) {
+            append("\nDownloaded:")
+            downloaded.forEach { append("\n  + ").append(it.name).append(" (").append(it.detail).append(')') }
+        }
+        if (replaced.isNotEmpty()) {
+            append("\nReplaced:")
+            replaced.forEach { append("\n  ~ ").append(it.name).append(" (").append(it.detail).append(')') }
+        }
+        if (alreadySynced.isNotEmpty()) {
+            append("\nAlready synced:")
+            alreadySynced.forEach { append("\n  = ").append(it.name) }
+        }
+        if (skipped.isNotEmpty()) {
+            append("\nSkipped:")
+            skipped.forEach { append("\n  - ").append(it.name).append(" — ").append(it.detail) }
+        }
+        if (failed.isNotEmpty()) {
+            append("\nFailed:")
+            failed.forEach { append("\n  ! ").append(it.name).append(" — ").append(it.detail) }
+        }
+    }
+}
