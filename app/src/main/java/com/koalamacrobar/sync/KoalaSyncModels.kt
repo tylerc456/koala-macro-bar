@@ -15,7 +15,13 @@ object KoalaSyncConstants {
     /** Drive subfolder under Agent Bridge where INSTRUCTIONS pad audio + metadata are uploaded. */
     const val INSTRUCTIONS_INBOX_FOLDER_NAME = "instructions-inbox"
     const val INSTRUCTIONS_PAD_LABEL = "INSTRUCTIONS"
+    const val INSTRUCTIONS_FALLBACK_PAD_INDEX = 0
+    const val INSTRUCTIONS_PAD0_FALLBACK_LABEL = "pad0"
     const val INSTRUCTIONS_FILE_PREFIX = "instructions-"
+
+    /** App-wide custom background image written to Koala's root SAF directory. */
+    const val HALO_BG_FILE_NAME = "bg.png"
+    const val PNG_MIME_TYPE = "image/png"
 
     /**
      * Generic binary MIME type. Using a specific type (or a zip type) risks the provider

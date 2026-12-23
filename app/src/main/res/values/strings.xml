@@ -71,4 +71,40 @@
     <string name="sync_overlay_tap_log_hint">Tap for full log</string>
     <string name="sync_overlay_open_macro_bar">Open Macro Bar</string>
     <string name="cd_sync_overlay_dismiss">Dismiss sync status</string>
+
+    <!-- Floating INSTRUCTIONS Pad -->
+    <string name="cd_instructions_pad">Floating Koala INSTRUCTIONS pad. Tap to sync and record or sync ready output; drag to move; long-press for menu.</string>
+    <string name="pad_label_instructions">INSTRUCTIONS</string>
+    <string name="pad_label_syncing">SYNCING…</string>
+    <string name="pad_label_recording">REC • STOP</string>
+    <string name="pad_label_uploading">UPLOADING…</string>
+    <string name="pad_label_working">MARK WORKING</string>
+    <string name="pad_label_ready">READY - TAP TO SYNC</string>
+    <string name="pad_label_reloading">RELOADING…</string>
+    <string name="pad_label_error">ERROR • TAP</string>
+
+    <string name="pad_menu_title">Koala Macro Bar</string>
+    <string name="cd_pad_menu_close">Close menu</string>
+    <string name="pad_menu_sync_now">SYNC NOW</string>
+    <string name="pad_menu_ask_voice">ASK (VOICE)</string>
+    <string name="pad_menu_explore">EXPLORE</string>
+    <string name="pad_menu_stop_explore">STOP EXPLORE</string>
+    <string name="pad_menu_stop">STOP</string>
+    <string name="pad_menu_auto_reload_on">Auto-reload in Koala: ON</string>
+    <string name="pad_menu_auto_reload_off">Auto-reload in Koala: OFF</string>
+    <string name="pad_menu_transparency_on">Semi-transparent when idle: ON</string>
+    <string name="pad_menu_transparency_off">Semi-transparent when idle: OFF</string>
+    <string name="pad_menu_reset_position">Reset pad position (Bank A slot 1)</string>
+    <string name="pad_menu_calibration">Calibration Mode</string>
+    <string name="pad_menu_open_app">Open Macro Bar App</string>
+    <string name="pad_menu_close_pad">Close Floating Pad</string>
+
+    <string name="pad_error_title_sync_blocked">Sync Setup Needed</string>
+    <string name="pad_error_btn_open_sync_setup">Open Sync Setup</string>
+    <string name="pad_error_dismiss">Dismiss</string>
+    <string name="pad_error_record_anyway">Record Instructions Anyway</string>
+    <string name="cd_pad_error_close">Close error detail</string>
+
+    <string name="btn_koala_write_halo_bg">Write Halo bg.png</string>
+    <string name="btn_koala_writing_halo">Writing bg.png…</string>
 </resources>

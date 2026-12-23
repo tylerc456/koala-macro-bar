@@ -1,0 +1,224 @@
+package com.koalamacrobar.overlay
+
+import com.koalamacrobar.explore.DriveAuthException
+import com.koalamacrobar.explore.VoiceAskConstants
+import com.koalamacrobar.explore.VoiceAskRecording
+import com.koalamacrobar.explore.VoiceAskUploadOutcome
+import com.koalamacrobar.explore.VoiceAskUploader
+import com.koalamacrobar.sync.InstructionsUploadTarget
+import com.koalamacrobar.sync.KoalaInstructionsUploader
+import com.koalamacrobar.sync.KoalaSongSyncer
+import com.koalamacrobar.sync.KoalaSyncConstants
+import kotlinx.coroutines.CancellationException
+import org.json.JSONObject
+import java.io.File
+
+/** Abstraction over uploading a floating-pad voice recording to Drive (unit-testable). */
+interface InstructionsPadAudioUploader {
+    suspend fun upload(
+        recording: VoiceAskRecording,
+        bridgeFolderId: String?,
+        initialState: InstructionsPadUploadState = InstructionsPadUploadState(),
+        onBeforeScreenshot: (suspend () -> Unit)? = null,
+        onAfterScreenshot: (suspend () -> Unit)? = null,
+        onPhase: (String) -> Unit = {}
+    ): InstructionsPadUploadOutcome
+}
+
+/**
+ * Uploads a recording captured on the floating INSTRUCTIONS pad to BOTH:
+ * 1. `Agent Bridge/explore/<yyyy-MM-dd-HHmm>/` via existing [VoiceAskUploader]
+ *    (`prompt.m4a`, `ask.json`, and best-effort `step-001.jpg` / `step-001.json`), AND
+ * 2. `Agent Bridge/instructions-inbox/` via [InstructionsUploadTarget]
+ *    (`instructions-pad-<yyyyMMdd-HHmmss>.m4a` + matching `.json` metadata) so Mark sees the
+ *    instruction whether polling Explore sessions or watching `instructions-inbox`.
+ *
+ * Guarantees:
+ * - Never deletes [VoiceAskRecording.audioFile] until BOTH destinations confirm.
+ * - Preserves partial progress in [InstructionsPadUploadState] so retries never duplicate
+ *   Explore sessions or already-uploaded inbox files.
+ */
+class InstructionsPadUploader(
+    private val voiceAskUploader: VoiceAskUploader,
+    private val inboxTarget: InstructionsUploadTarget?,
+    private val tempDir: File,
+    private val deviceName: String = "Android",
+    private val appVersion: String = "",
+    private val nowMs: () -> Long = System::currentTimeMillis
+) : InstructionsPadAudioUploader {
+
+    override suspend fun upload(
+        recording: VoiceAskRecording,
+        bridgeFolderId: String?,
+        initialState: InstructionsPadUploadState,
+        onBeforeScreenshot: (suspend () -> Unit)?,
+        onAfterScreenshot: (suspend () -> Unit)?,
+        onPhase: (String) -> Unit
+    ): InstructionsPadUploadOutcome {
+        if (!recording.audioFile.exists() || recording.audioFile.length() <= 0L) {
+            return InstructionsPadUploadOutcome.Failure(
+                message = "Recorded audio file is missing or empty.",
+                retryState = initialState
+            )
+        }
+
+        var state = initialState
+        tempDir.mkdirs()
+
+        // 1. Upload Explore session bundle (`prompt.m4a`, `ask.json`, `step-001.{jpg,json}`) using
+        //    a working copy so VoiceAskUploader's cleanup never deletes the original recording
+        //    before the instructions-inbox copy is confirmed.
+        val voiceResult = state.voiceAskResult ?: run {
+            val workingAudioCopy = File(tempDir, "pad-voice-ask-copy-${nowMs()}.m4a")
+            try {
+                recording.audioFile.copyTo(workingAudioCopy, overwrite = true)
+                val copyRecording = recording.copy(audioFile = workingAudioCopy)
+                when (
+                    val outcome = voiceAskUploader.upload(
+                        recording = copyRecording,
+                        bridgeFolderId = bridgeFolderId,
+                        initialState = state.voiceAskRetryState,
+                        onBeforeScreenshot = onBeforeScreenshot,
+                        onAfterScreenshot = onAfterScreenshot,
+                        onPhase = onPhase
+                    )
+                ) {
+                    is VoiceAskUploadOutcome.Success -> {
+                        state = state.copy(
+                            voiceAskResult = outcome.result,
+                            voiceAskRetryState = state.voiceAskRetryState.copy(
+                                sessionFolder = outcome.result.sessionFolder,
+                                audioUploaded = true,
+                                askJsonUploaded = true
+                            )
+                        )
+                        outcome.result
+                    }
+                    is VoiceAskUploadOutcome.Failure -> {
+                        return InstructionsPadUploadOutcome.Failure(
+                            message = outcome.message,
+                            retryState = state.copy(voiceAskRetryState = outcome.retryState),
+                            isAuthError = outcome.isAuthError
+                        )
+                    }
+                }
+            } finally {
+                runCatching { workingAudioCopy.delete() }
+            }
+        }
+
+        // 2. Upload copy + metadata JSON to `Agent Bridge/instructions-inbox/`.
+        val target = inboxTarget
+        if (target != null) {
+            try {
+                val inboxFolderId = state.inboxFolderId ?: run {
+                    onPhase("Resolving ${KoalaSyncConstants.INSTRUCTIONS_INBOX_FOLDER_NAME}…")
+                    target.resolveInboxFolderId().also { id ->
+                        state = state.copy(inboxFolderId = id)
+                    }
+                }
+
+                val uploadEpochMs = nowMs()
+                val baseName = state.inboxBaseName ?: run {
+                    val stamp = KoalaInstructionsUploader.formatFileTimestamp(uploadEpochMs)
+                    "${InstructionsPadConstants.PAD_INBOX_FILE_PREFIX}$stamp".also { name ->
+                        state = state.copy(inboxBaseName = name)
+                    }
+                }
+                val audioFileName = state.inboxAudioFileName ?: "$baseName.m4a".also {
+                    state = state.copy(inboxAudioFileName = it)
+                }
+                val metadataFileName = "$baseName.json"
+
+                if (!state.inboxAudioUploaded) {
+                    onPhase("Uploading $audioFileName…")
+                    target.uploadFile(
+                        parentId = inboxFolderId,
+                        fileName = audioFileName,
+                        mimeType = VoiceAskConstants.PROMPT_AUDIO_MIME_TYPE,
+                        file = recording.audioFile
+                    )
+                    state = state.copy(inboxAudioUploaded = true)
+                }
+
+                if (!state.inboxMetadataUploaded) {
+                    onPhase("Uploading $metadataFileName…")
+                    val audioSize = recording.audioFile.length()
+                    val audioMd5 = KoalaSongSyncer.md5Hex(recording.audioFile)
+                    val metadataJson = serializeInboxMetadata(
+                        audioFileName = audioFileName,
+                        audioSize = audioSize,
+                        audioMd5 = audioMd5,
+                        durationMs = recording.durationMs,
+                        createdAtIso = recording.createdAtIso,
+                        uploadedAtIso = KoalaInstructionsUploader.formatIsoUtc(uploadEpochMs),
+                        exploreSessionId = voiceResult.sessionFolder.name,
+                        device = deviceName,
+                        appVersion = appVersion
+                    )
+                    target.uploadText(
+                        parentId = inboxFolderId,
+                        fileName = metadataFileName,
+                        mimeType = KoalaSyncConstants.JSON_MIME_TYPE,
+                        content = metadataJson
+                    )
+                    state = state.copy(inboxMetadataUploaded = true)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DriveAuthException) {
+                return InstructionsPadUploadOutcome.Failure(
+                    message = e.message
+                        ?: "Google Drive sign-in expired while uploading to instructions-inbox. Re-authenticate and retry.",
+                    retryState = state,
+                    isAuthError = true
+                )
+            } catch (t: Throwable) {
+                val diagnosed = KoalaInstructionsUploader.diagnoseUploadError(t)
+                return InstructionsPadUploadOutcome.Failure(
+                    message = "Instructions inbox upload failed: $diagnosed (Audio saved locally)",
+                    retryState = state,
+                    isAuthError = false
+                )
+            }
+        }
+
+        // All uploads confirmed — safe to delete local audio file now.
+        runCatching { recording.audioFile.delete() }
+
+        return InstructionsPadUploadOutcome.Success(
+            InstructionsPadUploadResult(
+                voiceAskResult = voiceResult,
+                inboxAudioFileName = state.inboxAudioFileName
+            )
+        )
+    }
+
+    companion object {
+        fun serializeInboxMetadata(
+            audioFileName: String,
+            audioSize: Long,
+            audioMd5: String,
+            durationMs: Long,
+            createdAtIso: String,
+            uploadedAtIso: String,
+            exploreSessionId: String,
+            device: String,
+            appVersion: String
+        ): String = JSONObject().apply {
+            put("source", "instructions_pad")
+            put("upload_kind", "m4a")
+            put("audio_file", audioFileName)
+            put("pad_label", KoalaSyncConstants.INSTRUCTIONS_PAD_LABEL)
+            put("pad_index", KoalaSyncConstants.INSTRUCTIONS_FALLBACK_PAD_INDEX)
+            put("audio_size", audioSize)
+            put("audio_md5", audioMd5)
+            put("duration_ms", durationMs.coerceAtLeast(0L))
+            put("created_at", createdAtIso)
+            put("uploaded_at", uploadedAtIso)
+            put("explore_session", exploreSessionId)
+            put("device", device)
+            if (appVersion.isNotBlank()) put("app_version", appVersion)
+        }.toString(2) + "\n"
+    }
+}

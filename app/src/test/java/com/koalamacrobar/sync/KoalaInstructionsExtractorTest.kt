@@ -230,6 +230,81 @@ class KoalaInstructionsExtractorTest {
         assertTrue("Expected ParseError, got $result", result is InstructionExtractionResult.ParseError)
     }
 
+    @Test
+    fun fallsBackToUnnamedPad0WhenNoInstructionsLabelPresent() {
+        val wav = buildPcm16Wav(shortArrayOf(0, 900, -1800, 1400))
+        val samplerJson = """
+            {
+              "pads": [
+                {"pad": 0, "label": "", "sampleId": 3, "start": 0, "end": 4},
+                {"pad": 1, "label": "SNARE", "sampleId": 4, "start": 0, "end": 4}
+              ],
+              "samples": [
+                {"id": 3, "metadata": {"source": "Recorded"}},
+                {"id": 4, "metadata": {"source": "Imported"}}
+              ]
+            }
+        """.trimIndent()
+        val koala = writeZip(
+            "pad0-fallback.koala",
+            mapOf(
+                "sampler/sampler.json" to samplerJson.toByteArray(),
+                "sampler/3.wav" to wav,
+                "sampler/4.wav" to buildPcm16Wav(shortArrayOf(500, -500))
+            )
+        )
+        val outAudio = File(tempFolder.root, "pad0.wav")
+
+        val result = KoalaInstructionsExtractor.extract(koala, outAudio)
+        assertTrue("Expected ExtractedAudio via pad0 fallback, got $result", result is InstructionExtractionResult.ExtractedAudio)
+        val extracted = result as InstructionExtractionResult.ExtractedAudio
+        assertEquals(KoalaSyncConstants.INSTRUCTIONS_PAD0_FALLBACK_LABEL, extracted.padLabel)
+        assertEquals(0, extracted.padIndex)
+        assertEquals(3, extracted.sampleId)
+        assertArrayEquals(wav, outAudio.readBytes())
+    }
+
+    @Test
+    fun fallsBackToRecordedPad0EvenWhenLabeledAndIgnoresImportedLabeledPad0() {
+        val wav = buildPcm16Wav(shortArrayOf(200, -900, 1200, -600))
+        val recordedJson = """
+            {
+              "pads": [
+                {"pad": 0, "label": "VOICE NOTE", "sampleId": 5, "start": 0, "end": 4}
+              ],
+              "samples": [
+                {"id": 5, "metadata": {"source": "Recorded"}}
+              ]
+            }
+        """.trimIndent()
+        val recordedKoala = writeZip(
+            "pad0-recorded.koala",
+            mapOf("sampler/sampler.json" to recordedJson.toByteArray(), "sampler/5.wav" to wav)
+        )
+        val recordedRes = KoalaInstructionsExtractor.extract(recordedKoala, File(tempFolder.root, "rec.wav"))
+        assertTrue(recordedRes is InstructionExtractionResult.ExtractedAudio)
+        assertEquals("VOICE NOTE", (recordedRes as InstructionExtractionResult.ExtractedAudio).padLabel)
+
+        val importedJson = """
+            {
+              "pads": [
+                {"pad": 0, "label": "KICK", "sampleId": 6, "start": 0, "end": 4}
+              ],
+              "samples": [
+                {"id": 6, "metadata": {"source": "Imported"}}
+              ]
+            }
+        """.trimIndent()
+        val importedKoala = writeZip(
+            "pad0-imported.koala",
+            mapOf("sampler/sampler.json" to importedJson.toByteArray(), "sampler/6.wav" to wav)
+        )
+        assertEquals(
+            InstructionExtractionResult.NoInstructionsPad,
+            KoalaInstructionsExtractor.extract(importedKoala, File(tempFolder.root, "imp.wav"))
+        )
+    }
+
     // ---- Helpers -----------------------------------------------------------------------
 
     private fun writeZip(fileName: String, entries: Map<String, ByteArray>): File {

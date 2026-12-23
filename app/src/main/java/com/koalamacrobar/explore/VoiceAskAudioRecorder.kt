@@ -26,6 +26,12 @@ interface VoiceRecorder {
     fun cancel()
 
     fun release()
+
+    /**
+     * Returns the latest raw microphone amplitude (`0..32767`) while recording, or `0` when idle.
+     * Used by the floating INSTRUCTIONS pad to animate a Koala-like live recording waveform.
+     */
+    fun maxAmplitude(): Int = 0
 }
 
 /**
@@ -174,6 +180,12 @@ class AndroidVoiceRecorder(
         active = false
         reachedMaxDuration = false
         releaseInternal()
+    }
+
+    override fun maxAmplitude(): Int {
+        val mr = recorder ?: return 0
+        if (!active) return 0
+        return runCatching { mr.maxAmplitude.coerceAtLeast(0) }.getOrDefault(0)
     }
 
     private fun releaseInternal() {

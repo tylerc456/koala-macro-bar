@@ -66,6 +66,9 @@ class MacroAccessibilityService : AccessibilityService() {
             if (!cls.contains("Activity", ignoreCase = true)) return
         }
         lastForegroundAppPackage = pkg
+        if (KoalaReloadConstants.isKoalaPackage(pkg)) {
+            MacroExecutionBridge.notifyKoalaForegrounded()
+        }
     }
 
     override fun onInterrupt() {
