@@ -36,3 +36,19 @@ Considered 2026-12-22. A small local model parsing the screen into a
 text summary shrinks the upload but does not remove polling delay,
 adds download size / battery / heat, and puts a weaker, error-prone
 pair of eyes between the agent and the screen. Not pursuing.
+
+## Koala MIDI import on Android
+
+Tested 2026-12-22, does not work as documented. Manual says drop a
+.mid on a sequence slot or open it from the browser; notes map to
+pads from bank A pad 1. In practice on Tyler's S23: Koala's own
+browser and the SYSTEM picker (Settings > General > Import Audio)
+both filter .mid out; opening a .mid with Koala from Drive/Downloads
+gives a black screen and no sequence. Watch out: Drive uploads with
+audio/midi type download as .mid.rtx, which Koala rejects outright;
+upload as application/octet-stream.
+
+Next steps if revisited: ask Koala support (support@koalasampler.com)
+how Android MIDI import is meant to work, or test drag from the
+samples browser onto a sequence slot. Until then, piano-roll drawing
+via Explore is the route (docs/procedures/koala-piano-roll-chord.md).
